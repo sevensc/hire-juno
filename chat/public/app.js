@@ -5995,7 +5995,7 @@
   }
 
   // chat/src/call.js
-  function createCallController({ sendSignal, fetchIce, onChange, loadBlur }) {
+  function createCallController({ sendSignal, fetchIce, onChange, loadBlur, loadNoise }) {
     const tab = Math.random().toString(36).slice(2, 10);
     let me = null;
     let local = null;
@@ -6010,6 +6010,11 @@
     let blurOn = false;
     let blurBusy = false;
     let blurFailed = false;
+    let rawMic = null;
+    let noise = null;
+    let noiseOn = false;
+    let noiseBusy = false;
+    let noiseFailed = false;
     let screen = null;
     const sharingPeers = /* @__PURE__ */ new Set();
     const transcribing = /* @__PURE__ */ new Map();
@@ -6029,6 +6034,10 @@
         blurOn,
         blurBusy,
         blurFailed,
+        canFilterNoise: Boolean(loadNoise),
+        noiseOn,
+        noiseBusy,
+        noiseFailed,
         local,
         screen,
         canShareScreen: Boolean(navigator.mediaDevices?.getDisplayMedia),
@@ -6051,11 +6060,12 @@
       const k3 = key(member, peerTab);
       if (peers.has(k3)) return peers.get(k3);
       const pc = new RTCPeerConnection({ iceServers });
-      const peer = { member, tab: peerTab, pc, stream: null, screenStream: null, camSender: null, screenTx: null };
+      const peer = { member, tab: peerTab, pc, stream: null, screenStream: null, camSender: null, micSender: null, screenTx: null };
       peers.set(k3, peer);
       for (const track of local.getTracks()) {
         const sender = pc.addTrack(track, local);
         if (track.kind === "video") peer.camSender = sender;
+        else peer.micSender = sender;
       }
       if (screen) send(member, { kind: "sharing", on: true, toTab: peerTab });
       pc.onicecandidate = (event) => {
@@ -6195,6 +6205,13 @@
         });
       }));
     }
+    async function swapMicrophone(track) {
+      track.enabled = micOn;
+      for (const old of local.getAudioTracks()) local.removeTrack(old);
+      local.addTrack(track);
+      await Promise.all([...peers.values()].map((peer) => peer.micSender?.replaceTrack(track).catch(() => {
+      })));
+    }
     return {
       tab,
       state,
@@ -6214,6 +6231,10 @@
         iceServers = ice.iceServers || [];
         local = await navigator.mediaDevices.getUserMedia({ audio: true, video: { facingMode: "user" } });
         rawCam = local.getVideoTracks()[0] || null;
+        rawMic = local.getAudioTracks()[0] || null;
+        noiseOn = false;
+        noiseBusy = false;
+        noiseFailed = false;
         joined = true;
         micOn = true;
         camOn = true;
@@ -6260,7 +6281,13 @@
         for (const k3 of [...peers.keys()]) dropPeer(k3);
         for (const track of local?.getTracks() || []) track.stop();
         rawCam?.stop();
+        rawMic?.stop();
         blur?.stop();
+        noise?.stop();
+        rawMic = null;
+        noise = null;
+        noiseOn = false;
+        noiseBusy = false;
         rawCam = null;
         blur = null;
         blurOn = false;
@@ -6272,6 +6299,7 @@
       toggleMic() {
         micOn = !micOn;
         for (const track of local?.getAudioTracks() || []) track.enabled = micOn;
+        if (rawMic) rawMic.enabled = micOn;
         changed();
       },
       toggleCam() {
@@ -6279,6 +6307,34 @@
         for (const track of local?.getVideoTracks() || []) track.enabled = camOn;
         if (rawCam) rawCam.enabled = camOn;
         changed();
+      },
+      // Sends the voice through a noise filter instead of the plain microphone (or back).
+      async setNoiseFilter(on) {
+        if (!loadNoise || !joined || !rawMic || on === noiseOn || noiseBusy) return;
+        noiseBusy = true;
+        noiseFailed = false;
+        changed();
+        try {
+          if (on) {
+            const handle2 = await loadNoise(rawMic);
+            if (!joined) {
+              handle2.stop();
+              return;
+            }
+            noise = handle2;
+            await swapMicrophone(handle2.track);
+          } else {
+            await swapMicrophone(rawMic);
+            noise?.stop();
+            noise = null;
+          }
+          noiseOn = on;
+        } catch {
+          noiseFailed = true;
+        } finally {
+          noiseBusy = false;
+          changed();
+        }
       },
       // Sends a blurred picture of the camera instead of the plain one (or back).
       async setBlur(on) {
@@ -7704,6 +7760,7 @@
       return;
     }
     if (callBlurPreference.get()) call.setBlur(true);
+    if (callNoisePreference.get()) call.setNoiseFilter(true);
     if (starting) {
       socket.send(JSON.stringify({ type: "channel_message", channelId, text: "Started a video call. Tap the camera in #team to join.", attachments: [] }));
     }
@@ -9663,6 +9720,15 @@
       b2.addEventListener("click", onClick);
       return b2;
     };
+    const noiseControl = (callState) => {
+      const label = callState.noiseBusy ? "Loading filter\u2026" : callState.noiseFailed ? "Filter failed, retry" : callState.noiseOn ? "Noise filter on" : "Noise filter off";
+      const b2 = control(label, callState.noiseOn, () => {
+        callNoisePreference.set(!callState.noiseOn);
+        call.setNoiseFilter(!callState.noiseOn);
+      });
+      b2.disabled = callState.noiseBusy;
+      return b2;
+    };
     const blurControl = (callState) => {
       const label = callState.blurBusy ? "Loading blur\u2026" : callState.blurFailed ? "Blur failed, retry" : callState.blurOn ? "Unblur" : "Blur background";
       const b2 = control(label, true, () => {
@@ -9746,6 +9812,7 @@
       ...pipAvailable ? [control("Small window", true, () => openCallWindow())] : [],
       control(state.micOn ? "Mute" : "Unmute", state.micOn, () => call.toggleMic()),
       control(state.camOn ? "Camera off" : "Camera on", state.camOn, () => call.toggleCam()),
+      ...state.canFilterNoise ? [noiseControl(state)] : [],
       ...state.canBlur ? [blurControl(state)] : [],
       ...state.canShareScreen ? [control(state.screen ? "Stop sharing" : "Share screen", !state.screen, () => {
         (state.screen ? call.stopScreen() : call.shareScreen()).catch(() => {
@@ -10176,13 +10243,40 @@ ${source}`;
       }
     }
   };
+  var canFilterNoise = typeof WebAssembly === "object" && typeof AudioWorkletNode === "function" && typeof AudioContext === "function";
+  var noiseFilterModule = null;
+  async function loadNoiseFilter(track) {
+    noiseFilterModule ||= import(new URL("./noise-suppression.js", document.baseURI).href);
+    try {
+      return (await noiseFilterModule).startNoiseSuppression(track, document.baseURI);
+    } catch (err) {
+      noiseFilterModule = null;
+      throw err;
+    }
+  }
+  var callNoisePreference = {
+    get() {
+      try {
+        return localStorage.getItem("callNoise") !== "0";
+      } catch {
+        return true;
+      }
+    },
+    set(on) {
+      try {
+        localStorage.setItem("callNoise", on ? "1" : "0");
+      } catch {
+      }
+    }
+  };
   var call = createCallController({
     sendSignal: (to, data) => {
       if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "call_signal", to, data }));
     },
     fetchIce: () => fetch("api/ice").then((r3) => r3.json()),
     onChange: renderCall,
-    loadBlur: canBlurBackground ? loadBackgroundBlur : void 0
+    loadBlur: canBlurBackground ? loadBackgroundBlur : void 0,
+    loadNoise: canFilterNoise ? loadNoiseFilter : void 0
   });
   window.addEventListener("pagehide", () => call.leave());
   document.addEventListener("visibilitychange", () => {

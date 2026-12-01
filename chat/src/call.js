@@ -21,7 +21,10 @@
 // The background blur is optional: `loadBlur(track)` gives back
 // { track, stop } with a blurred version of the camera track (see
 // background-blur.js). Without it the call has no blur.
-export function createCallController({ sendSignal, fetchIce, onChange, loadBlur }) {
+// The noise filter is optional too: `loadNoise(track)` gives back
+// { track, stop } with a quieter version of the microphone track (see
+// noise-suppression.js).
+export function createCallController({ sendSignal, fetchIce, onChange, loadBlur, loadNoise }) {
   const tab = Math.random().toString(36).slice(2, 10);
   let me = null; // room member id of this person
   let local = null; // MediaStream
@@ -36,6 +39,11 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur 
   let blurOn = false;
   let blurBusy = false;
   let blurFailed = false;
+  let rawMic = null; // the microphone's own track, while a filtered one is sent instead
+  let noise = null; // { track, stop } of the running noise filter
+  let noiseOn = false;
+  let noiseBusy = false;
+  let noiseFailed = false;
   let screen = null; // MediaStream of a shared screen, while sharing
   const sharingPeers = new Set(); // keys of peers sharing their screen
   const transcribing = new Map(); // key -> member of tabs writing a transcript
@@ -57,6 +65,10 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur 
       blurOn,
       blurBusy,
       blurFailed,
+      canFilterNoise: Boolean(loadNoise),
+      noiseOn,
+      noiseBusy,
+      noiseFailed,
       local,
       screen,
       canShareScreen: Boolean(navigator.mediaDevices?.getDisplayMedia),
@@ -81,11 +93,12 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur 
     const k = key(member, peerTab);
     if (peers.has(k)) return peers.get(k);
     const pc = new RTCPeerConnection({ iceServers });
-    const peer = { member, tab: peerTab, pc, stream: null, screenStream: null, camSender: null, screenTx: null };
+    const peer = { member, tab: peerTab, pc, stream: null, screenStream: null, camSender: null, micSender: null, screenTx: null };
     peers.set(k, peer);
     for (const track of local.getTracks()) {
       const sender = pc.addTrack(track, local);
       if (track.kind === 'video') peer.camSender = sender;
+      else peer.micSender = sender;
     }
     if (screen) send(member, { kind: 'sharing', on: true, toTab: peerTab });
     pc.onicecandidate = (event) => {
@@ -236,6 +249,14 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur 
     }));
   }
 
+  // Puts another audio track on the microphone's place, own stream and every connection.
+  async function swapMicrophone(track) {
+    track.enabled = micOn;
+    for (const old of local.getAudioTracks()) local.removeTrack(old);
+    local.addTrack(track);
+    await Promise.all([...peers.values()].map((peer) => peer.micSender?.replaceTrack(track).catch(() => {})));
+  }
+
   return {
     tab,
     state,
@@ -254,6 +275,10 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur 
       iceServers = ice.iceServers || [];
       local = await navigator.mediaDevices.getUserMedia({ audio: true, video: { facingMode: 'user' } });
       rawCam = local.getVideoTracks()[0] || null;
+      rawMic = local.getAudioTracks()[0] || null;
+      noiseOn = false;
+      noiseBusy = false;
+      noiseFailed = false;
       joined = true;
       micOn = true;
       camOn = true;
@@ -300,7 +325,13 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur 
       for (const k of [...peers.keys()]) dropPeer(k);
       for (const track of local?.getTracks() || []) track.stop();
       rawCam?.stop();
+      rawMic?.stop();
       blur?.stop();
+      noise?.stop();
+      rawMic = null;
+      noise = null;
+      noiseOn = false;
+      noiseBusy = false;
       rawCam = null;
       blur = null;
       blurOn = false;
@@ -312,6 +343,7 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur 
     toggleMic() {
       micOn = !micOn;
       for (const track of local?.getAudioTracks() || []) track.enabled = micOn;
+      if (rawMic) rawMic.enabled = micOn;
       changed();
     },
     toggleCam() {
@@ -319,6 +351,34 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur 
       for (const track of local?.getVideoTracks() || []) track.enabled = camOn;
       if (rawCam) rawCam.enabled = camOn;
       changed();
+    },
+    // Sends the voice through a noise filter instead of the plain microphone (or back).
+    async setNoiseFilter(on) {
+      if (!loadNoise || !joined || !rawMic || on === noiseOn || noiseBusy) return;
+      noiseBusy = true;
+      noiseFailed = false;
+      changed();
+      try {
+        if (on) {
+          const handle = await loadNoise(rawMic);
+          if (!joined) {
+            handle.stop();
+            return;
+          }
+          noise = handle;
+          await swapMicrophone(handle.track);
+        } else {
+          await swapMicrophone(rawMic);
+          noise?.stop();
+          noise = null;
+        }
+        noiseOn = on;
+      } catch {
+        noiseFailed = true;
+      } finally {
+        noiseBusy = false;
+        changed();
+      }
     },
     // Sends a blurred picture of the camera instead of the plain one (or back).
     async setBlur(on) {

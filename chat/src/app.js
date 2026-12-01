@@ -1482,6 +1482,7 @@ async function startOrJoinRoomCall(channelId) {
     return;
   }
   if (callBlurPreference.get()) call.setBlur(true);
+  if (callNoisePreference.get()) call.setNoiseFilter(true);
   if (starting) {
     socket.send(JSON.stringify({ type: 'channel_message', channelId, text: 'Started a video call. Tap the camera in #team to join.', attachments: [] }));
   }
@@ -4209,6 +4210,17 @@ function renderCall(state) {
     b.addEventListener('click', onClick);
     return b;
   };
+  const noiseControl = (callState) => {
+    const label = callState.noiseBusy ? 'Loading filter…'
+      : callState.noiseFailed ? 'Filter failed, retry'
+      : callState.noiseOn ? 'Noise filter on' : 'Noise filter off';
+    const b = control(label, callState.noiseOn, () => {
+      callNoisePreference.set(!callState.noiseOn);
+      call.setNoiseFilter(!callState.noiseOn);
+    });
+    b.disabled = callState.noiseBusy;
+    return b;
+  };
   const blurControl = (callState) => {
     const label = callState.blurBusy ? 'Loading blur…'
       : callState.blurFailed ? 'Blur failed, retry'
@@ -4296,6 +4308,7 @@ function renderCall(state) {
     ...(pipAvailable ? [control('Small window', true, () => openCallWindow())] : []),
     control(state.micOn ? 'Mute' : 'Unmute', state.micOn, () => call.toggleMic()),
     control(state.camOn ? 'Camera off' : 'Camera on', state.camOn, () => call.toggleCam()),
+    ...(state.canFilterNoise ? [noiseControl(state)] : []),
     ...(state.canBlur ? [blurControl(state)] : []),
     ...(state.canShareScreen
       ? [control(state.screen ? 'Stop sharing' : 'Share screen', !state.screen, () => {
@@ -4769,6 +4782,30 @@ const callBlurPreference = {
   },
 };
 
+// The noise filter is its own file as well, loaded when a call starts; on
+// unless the person turned it off.
+const canFilterNoise = typeof WebAssembly === 'object'
+  && typeof AudioWorkletNode === 'function'
+  && typeof AudioContext === 'function';
+let noiseFilterModule = null;
+async function loadNoiseFilter(track) {
+  noiseFilterModule ||= import(new URL('./noise-suppression.js', document.baseURI).href);
+  try {
+    return (await noiseFilterModule).startNoiseSuppression(track, document.baseURI);
+  } catch (err) {
+    noiseFilterModule = null;
+    throw err;
+  }
+}
+const callNoisePreference = {
+  get() {
+    try { return localStorage.getItem('callNoise') !== '0'; } catch { return true; }
+  },
+  set(on) {
+    try { localStorage.setItem('callNoise', on ? '1' : '0'); } catch { /* not remembered */ }
+  },
+};
+
 const call = createCallController({
   sendSignal: (to, data) => {
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'call_signal', to, data }));
@@ -4776,6 +4813,7 @@ const call = createCallController({
   fetchIce: () => fetch('api/ice').then((r) => r.json()),
   onChange: renderCall,
   loadBlur: canBlurBackground ? loadBackgroundBlur : undefined,
+  loadNoise: canFilterNoise ? loadNoiseFilter : undefined,
 });
 window.addEventListener('pagehide', () => call.leave());
 

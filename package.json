@@ -29,7 +29,7 @@
   },
   "scripts": {
     "test": "node --test",
-    "build:chat": "esbuild chat/src/app.js --bundle --outfile=chat/public/app.js --format=iife && esbuild chat/src/transcribe-worker.js --bundle --format=esm --platform=browser --outfile=chat/public/transcribe-worker.js && esbuild chat/src/background-blur.js --bundle --minify --format=esm --platform=browser --legal-comments=eof --outfile=chat/public/background-blur.js && esbuild chat/src/mermaid-entry.js --bundle --minify --format=iife --platform=browser --legal-comments=eof --outfile=chat/public/mermaid.js",
+    "build:chat": "esbuild chat/src/app.js --bundle --outfile=chat/public/app.js --format=iife && esbuild chat/src/transcribe-worker.js --bundle --format=esm --platform=browser --outfile=chat/public/transcribe-worker.js && esbuild chat/src/noise-suppression.js --bundle --minify --format=esm --platform=browser --legal-comments=eof --outfile=chat/public/noise-suppression.js && esbuild chat/src/background-blur.js --bundle --minify --format=esm --platform=browser --legal-comments=eof --outfile=chat/public/background-blur.js && esbuild chat/src/mermaid-entry.js --bundle --minify --format=iife --platform=browser --legal-comments=eof --outfile=chat/public/mermaid.js",
     "prepublishOnly": "npm run build:chat"
   },
   "files": [
@@ -65,6 +65,7 @@
   "devDependencies": {
     "@huggingface/transformers": "^4.3.2",
     "@mediapipe/tasks-vision": "0.10.22-rc.20250304",
+    "@sapphi-red/web-noise-suppressor": "0.4.2",
     "esbuild": "^0.28.2",
     "htm": "^3.1.1",
     "markdown-it": "^15.0.3",
