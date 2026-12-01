@@ -44,6 +44,8 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
   let noiseOn = false;
   let noiseBusy = false;
   let noiseFailed = false;
+  let micBusy = false;
+  const attempts = new Map(); // peer key -> how often its connection was set up again
   let screen = null; // MediaStream of a shared screen, while sharing
   const sharingPeers = new Set(); // keys of peers sharing their screen
   const transcribing = new Map(); // key -> member of tabs writing a transcript
@@ -118,17 +120,39 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
       event.track.onunmute = changed;
       changed();
     };
+    // A connection that is not up after a while, or that failed, is set up
+    // again (a few times) instead of staying missing for the rest of the call.
+    peer.timer = setTimeout(() => { if (peers.get(k) === peer && pc.connectionState !== 'connected') retry(k, peer); }, 10000);
     pc.onconnectionstatechange = () => {
-      if (['failed', 'closed'].includes(pc.connectionState)) dropPeer(k);
-      else changed();
+      if (pc.connectionState === 'connected') {
+        clearTimeout(peer.timer);
+        attempts.delete(k);
+        changed();
+      } else if (['failed', 'closed'].includes(pc.connectionState)) {
+        if (peers.get(k) === peer) retry(k, peer);
+      } else changed();
     };
     changed();
     return peer;
   }
 
+  // Sets up the connection to a tab in the call again, up to three times.
+  function retry(k, peer) {
+    const { member, tab: peerTab } = peer;
+    dropPeer(k);
+    const n = (attempts.get(k) || 0) + 1;
+    attempts.set(k, n);
+    if (n > 3 || !joined || !others.has(k)) return;
+    console.warn(`call: connection to ${k} did not come up, trying again (${n}/3)`);
+    // Whoever has the greater key offers; the other side asks for it.
+    if (myKey() > k) meet(member, peerTab);
+    else send(member, { kind: 'redo', toTab: peerTab });
+  }
+
   function dropPeer(k) {
     const peer = peers.get(k);
     if (!peer) return;
+    clearTimeout(peer.timer);
     peers.delete(k);
     sharingPeers.delete(k);
     transcribing.delete(k);
@@ -154,7 +178,11 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
 
   // A tab that is in the call too: whoever has the greater key offers.
   function meet(member, peerTab) {
-    if (!joined || peers.has(key(member, peerTab))) return;
+    if (!joined) return;
+    // A connection that already broke does not count as one.
+    const old = peers.get(key(member, peerTab));
+    if (old && ['failed', 'closed', 'disconnected'].includes(old.pc.connectionState)) dropPeer(key(member, peerTab));
+    if (peers.has(key(member, peerTab))) return;
     if (myKey() > key(member, peerTab)) offerTo(member, peerTab).catch(() => dropPeer(key(member, peerTab)));
   }
 
@@ -178,6 +206,12 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
         others.set(k, { member: from, seen: Date.now() });
         meet(from, data.tab);
         changed();
+        return;
+      case 'redo':
+        if (joined && others.has(k)) {
+          dropPeer(k);
+          meet(from, data.tab);
+        }
         return;
       case 'away':
         if (data.on) away.add(k);
@@ -262,7 +296,7 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
     state,
     // Called with every 'call_signal' the chat's WebSocket delivers.
     onSignal(from, data) {
-      handle(from, data).catch(() => {});
+      handle(from, data).catch((err) => console.warn(`call: signal ${data?.kind} from ${from} failed:`, err));
     },
     // Asks whether a call is running (when the team room is opened).
     probe() {
@@ -340,8 +374,37 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
       joined = false;
       changed();
     },
+    // A phone stops the microphone while the app is in the background and does
+    // not always start it again: get a new one and put it on every connection.
+    async refreshMicrophone() {
+      if (!joined || !rawMic || micBusy || !navigator.mediaDevices) return;
+      if (rawMic.readyState === 'live' && !rawMic.muted) return;
+      micBusy = true;
+      try {
+        const fresh = (await navigator.mediaDevices.getUserMedia({ audio: true })).getAudioTracks()[0];
+        if (!joined) { fresh.stop(); return; }
+        const old = rawMic;
+        const oldNoise = noise;
+        rawMic = fresh;
+        fresh.enabled = micOn;
+        if (noiseOn && loadNoise) {
+          noise = await loadNoise(fresh);
+          await swapMicrophone(noise.track);
+        } else {
+          await swapMicrophone(fresh);
+        }
+        oldNoise?.stop();
+        old.stop();
+      } catch (err) {
+        console.warn('call: could not get the microphone back:', err);
+      } finally {
+        micBusy = false;
+        changed();
+      }
+    },
     toggleMic() {
       micOn = !micOn;
+      if (micOn) this.refreshMicrophone();
       for (const track of local?.getAudioTracks() || []) track.enabled = micOn;
       if (rawMic) rawMic.enabled = micOn;
       changed();

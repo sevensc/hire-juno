@@ -6015,6 +6015,8 @@
     let noiseOn = false;
     let noiseBusy = false;
     let noiseFailed = false;
+    let micBusy = false;
+    const attempts = /* @__PURE__ */ new Map();
     let screen = null;
     const sharingPeers = /* @__PURE__ */ new Set();
     const transcribing = /* @__PURE__ */ new Map();
@@ -6083,16 +6085,35 @@
         event.track.onunmute = changed;
         changed();
       };
+      peer.timer = setTimeout(() => {
+        if (peers.get(k3) === peer && pc.connectionState !== "connected") retry(k3, peer);
+      }, 1e4);
       pc.onconnectionstatechange = () => {
-        if (["failed", "closed"].includes(pc.connectionState)) dropPeer(k3);
-        else changed();
+        if (pc.connectionState === "connected") {
+          clearTimeout(peer.timer);
+          attempts.delete(k3);
+          changed();
+        } else if (["failed", "closed"].includes(pc.connectionState)) {
+          if (peers.get(k3) === peer) retry(k3, peer);
+        } else changed();
       };
       changed();
       return peer;
     }
+    function retry(k3, peer) {
+      const { member, tab: peerTab } = peer;
+      dropPeer(k3);
+      const n3 = (attempts.get(k3) || 0) + 1;
+      attempts.set(k3, n3);
+      if (n3 > 3 || !joined || !others.has(k3)) return;
+      console.warn(`call: connection to ${k3} did not come up, trying again (${n3}/3)`);
+      if (myKey() > k3) meet(member, peerTab);
+      else send(member, { kind: "redo", toTab: peerTab });
+    }
     function dropPeer(k3) {
       const peer = peers.get(k3);
       if (!peer) return;
+      clearTimeout(peer.timer);
       peers.delete(k3);
       sharingPeers.delete(k3);
       transcribing.delete(k3);
@@ -6117,7 +6138,10 @@
       send(member, { kind: "offer", toTab: peerTab, sdp: peer.pc.localDescription.toJSON() });
     }
     function meet(member, peerTab) {
-      if (!joined || peers.has(key(member, peerTab))) return;
+      if (!joined) return;
+      const old = peers.get(key(member, peerTab));
+      if (old && ["failed", "closed", "disconnected"].includes(old.pc.connectionState)) dropPeer(key(member, peerTab));
+      if (peers.has(key(member, peerTab))) return;
       if (myKey() > key(member, peerTab)) offerTo(member, peerTab).catch(() => dropPeer(key(member, peerTab)));
     }
     async function handle(from, data) {
@@ -6140,6 +6164,12 @@
           others.set(k3, { member: from, seen: Date.now() });
           meet(from, data.tab);
           changed();
+          return;
+        case "redo":
+          if (joined && others.has(k3)) {
+            dropPeer(k3);
+            meet(from, data.tab);
+          }
           return;
         case "away":
           if (data.on) away.add(k3);
@@ -6217,8 +6247,7 @@
       state,
       // Called with every 'call_signal' the chat's WebSocket delivers.
       onSignal(from, data) {
-        handle(from, data).catch(() => {
-        });
+        handle(from, data).catch((err) => console.warn(`call: signal ${data?.kind} from ${from} failed:`, err));
       },
       // Asks whether a call is running (when the team room is opened).
       probe() {
@@ -6296,8 +6325,40 @@
         joined = false;
         changed();
       },
+      // A phone stops the microphone while the app is in the background and does
+      // not always start it again: get a new one and put it on every connection.
+      async refreshMicrophone() {
+        if (!joined || !rawMic || micBusy || !navigator.mediaDevices) return;
+        if (rawMic.readyState === "live" && !rawMic.muted) return;
+        micBusy = true;
+        try {
+          const fresh = (await navigator.mediaDevices.getUserMedia({ audio: true })).getAudioTracks()[0];
+          if (!joined) {
+            fresh.stop();
+            return;
+          }
+          const old = rawMic;
+          const oldNoise = noise;
+          rawMic = fresh;
+          fresh.enabled = micOn;
+          if (noiseOn && loadNoise) {
+            noise = await loadNoise(fresh);
+            await swapMicrophone(noise.track);
+          } else {
+            await swapMicrophone(fresh);
+          }
+          oldNoise?.stop();
+          old.stop();
+        } catch (err) {
+          console.warn("call: could not get the microphone back:", err);
+        } finally {
+          micBusy = false;
+          changed();
+        }
+      },
       toggleMic() {
         micOn = !micOn;
+        if (micOn) this.refreshMicrophone();
         for (const track of local?.getAudioTracks() || []) track.enabled = micOn;
         if (rawMic) rawMic.enabled = micOn;
         changed();
@@ -6638,6 +6699,12 @@
         for (const p3 of participants) attach(p3.key, p3.stream, p3.name);
         for (const k3 of [...sources.keys()]) if (!keys.has(k3)) detach(k3);
       },
+      // What has been written down so far, same shape as stop() returns; for
+      // the backup that survives a crash of the page.
+      snapshot() {
+        if (!startedAt) return null;
+        return { startedAt, endedAt: Date.now(), model: modelName, lines: [...lines].sort((a3, b2) => a3.at - b2.at) };
+      },
       // Stops listening, waits for the pieces still queued, returns the lines.
       async stop() {
         if (!startedAt || stopping) return null;
@@ -6651,6 +6718,27 @@
         return result;
       }
     };
+  }
+  var BACKUP_KEY = "callTranscriptBackup";
+  function saveTranscriptBackup(snapshot, storage = globalThis.localStorage) {
+    try {
+      if (snapshot) storage.setItem(BACKUP_KEY, JSON.stringify(snapshot));
+    } catch {
+    }
+  }
+  function loadTranscriptBackup(storage = globalThis.localStorage) {
+    try {
+      const value = JSON.parse(storage.getItem(BACKUP_KEY));
+      return value && Array.isArray(value.lines) && value.startedAt ? value : null;
+    } catch {
+      return null;
+    }
+  }
+  function clearTranscriptBackup(storage = globalThis.localStorage) {
+    try {
+      storage.removeItem(BACKUP_KEY);
+    } catch {
+    }
   }
   function transcriptArtifact({ startedAt, endedAt, model, lines }) {
     const date = new Date(startedAt).toLocaleDateString([], { day: "2-digit", month: "2-digit", year: "numeric" });
@@ -6669,7 +6757,8 @@
   }
 
   // chat/src/wake-word.js
-  var GREETINGS = /* @__PURE__ */ new Set(["hey", "hay", "hei", "hi", "hallo", "ok", "okay", "okey", "ey", "he"]);
+  var GREETINGS = /* @__PURE__ */ new Set(["hey", "hay", "hei", "hej", "hi", "hallo", "ok", "okay", "okey", "ey", "he", "heya", "heyy"]);
+  var LINKING = /* @__PURE__ */ new Set(["dass", "und", "oder", "aber", "weil", "damit", "denn", "sondern", "wenn", "ob", "sowie", "that", "and", "or", "but", "because", "if", "then", "to", "for", "of", "the", "a", "ein", "eine", "einen", "der", "die", "den", "dem"]);
   var MIN_REQUEST_WORDS = 2;
   function plain(text2) {
     return text2.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/ß/g, "ss");
@@ -6691,13 +6780,26 @@
     const names = colleagues.map((c3) => ({ colleague: c3, name: plain(String(c3.name || "").split(/\s+/)[0]) })).filter((n3) => n3.name);
     const exact = names.filter((n3) => n3.name === word);
     if (exact.length) return exact.length === 1 ? exact[0].colleague : null;
-    const near = names.filter((n3) => n3.name.length >= 5 && distance(n3.name, word) <= 1);
-    return near.length === 1 ? near[0].colleague : null;
+    for (const [slack, minLength] of [[1, 5], [2, 5]]) {
+      const near = names.filter((n3) => n3.name.length >= minLength && distance(n3.name, word) <= slack);
+      if (near.length === 1) return near[0].colleague;
+      if (near.length > 1) return null;
+    }
+    return null;
   }
   function findWake(text2, colleagues) {
     const words = [...String(text2).matchAll(/[\p{L}]+/gu)];
     for (let i3 = 0; i3 + 1 < words.length; i3 += 1) {
-      if (!GREETINGS.has(plain(words[i3][0]))) continue;
+      const first = plain(words[i3][0]);
+      const joined = [...GREETINGS].find((g2) => g2.length >= 2 && first.length > g2.length + 2 && first.startsWith(g2));
+      if (joined && i3 >= 0) {
+        const merged = colleagueFor(first.slice(joined.length), colleagues);
+        if (merged) {
+          const end2 = words[i3].index + words[i3][0].length;
+          return { colleague: merged, request: String(text2).slice(end2).replace(/^[\s,.:;!?–—-]+/, "").trim() };
+        }
+      }
+      if (!GREETINGS.has(first)) continue;
       const colleague = colleagueFor(plain(words[i3 + 1][0]), colleagues);
       if (!colleague) continue;
       const end = words[i3 + 1].index + words[i3 + 1][0].length;
@@ -6706,7 +6808,13 @@
     return null;
   }
   var wordCount = (text2) => (text2.match(/[\p{L}\p{N}]+/gu) || []).length;
-  var isComplete = (text2) => wordCount(text2) >= MIN_REQUEST_WORDS && /[.!?…]["')»“”]*\s*$/u.test(text2.trim());
+  function isOpen(text2) {
+    const t4 = text2.trim();
+    if (/[,:;–—-]$|…$|\.\.\.$/u.test(t4)) return true;
+    if (/[.!?]["')»“”]*$/u.test(t4)) return false;
+    const last = [...t4.matchAll(/[\p{L}]+/gu)].pop();
+    return Boolean(last) && LINKING.has(plain(last[0]));
+  }
   var END_WORDS = /* @__PURE__ */ new Set(["ende", "end"]);
   var CANCEL_WORDS = /* @__PURE__ */ new Set(["abbrechen", "abbruch", "stopp", "stop"]);
   function findClosing(text2, colleague) {
@@ -6728,8 +6836,10 @@
     let session = null;
     const ask = (speaker, colleague, parts) => ({ kind: "ask", speaker, colleague, request: parts.join("\n") });
     function begin(speaker, colleague, text2, t4) {
-      if (isComplete(text2)) return ask(speaker, colleague, [text2]);
-      session = { speaker, colleague, parts: text2 ? [text2] : [], since: t4 };
+      const dictation = /^diktat\b[\s,.:;!?–—-]*/iu.exec(text2);
+      const request = dictation ? text2.slice(dictation[0].length).trim() : text2;
+      if (!dictation && request && !isOpen(request)) return ask(speaker, colleague, [request]);
+      session = { speaker, colleague, parts: request ? [request] : [], since: t4 };
       return { kind: "listening", speaker, colleague };
     }
     return {
@@ -6760,7 +6870,7 @@
           waiting.delete(speaker);
           const closing = findClosing(wake.request, wake.colleague);
           if (closing) return closing.kind === "end" && closing.before ? ask(speaker, wake.colleague, [closing.before]) : null;
-          if (wordCount(wake.request) < MIN_REQUEST_WORDS) {
+          if (wordCount(wake.request) < MIN_REQUEST_WORDS && !/^diktat\b/iu.test(wake.request)) {
             waiting.set(speaker, { colleague: wake.colleague, request: wake.request, since: t4 });
             return null;
           }
@@ -9690,6 +9800,13 @@
       video2.setAttribute("playsinline", "");
       const caption = document.createElement("figcaption");
       tile.append(video2, caption);
+      const showSize = () => {
+        const size = video2.videoWidth ? ` \xB7 ${video2.videoWidth}\xD7${video2.videoHeight}` : "";
+        caption.textContent = `${tile.dataset.label || ""}${size}`;
+      };
+      video2.addEventListener("loadedmetadata", showSize);
+      video2.addEventListener("resize", showSize);
+      tile.showSize = showSize;
       callVideos.set(keyName, tile);
     }
     const video = tile.querySelector("video");
@@ -9701,7 +9818,8 @@
     video.classList.toggle("call-tile__video--mirrored", mirrored);
     video.classList.toggle("call-tile__video--screen", screen);
     if (stream && video.srcObject !== stream) video.srcObject = stream;
-    tile.querySelector("figcaption").textContent = label;
+    tile.dataset.label = label;
+    tile.showSize();
     return tile;
   }
   var screenTileKey = (peer) => peer.screenStream ? `${peer.key}:screen` : peer.key;
@@ -9949,6 +10067,7 @@
       state.peers.length ? "" : "Waiting for the others to join\u2026",
       big ? "Tap the big picture to go back to all." : state.peers.length ? "Tap a picture to make it big." : "",
       ts.running ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ""}). Say "Hey <name>" and a request to ask a colleague in #team.` : "",
+      ts.running && lastHeard ? `Heard: ${lastHeard.speaker}: ${lastHeard.text.length > 90 ? `${lastHeard.text.slice(0, 90)}\u2026` : lastHeard.text}` : "",
       wakeListener.active() ? `${wakeListener.active().colleague.name} is listening to ${wakeListener.active().speaker}. Say "${wakeListener.active().colleague.name} Ende" to send, "${wakeListener.active().colleague.name} abbrechen" to drop it.` : "",
       others.length ? `Transcription running (${others.join(", ")}).` : ""
     ].filter(Boolean).join(" ");
@@ -10306,6 +10425,7 @@ ${source}`;
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !artifactViewerEl.hidden) closeArtifact();
   });
+  var lastHeard = null;
   var wakeListener = createWakeListener({ colleagues: () => colleaguesList });
   function askColleagueFromCall({ speaker, colleague, request }) {
     if (socket.readyState !== WebSocket.OPEN) return;
@@ -10320,6 +10440,8 @@ ${source}`;
   var transcriber = createTranscriber({
     onChange: () => renderCall(call.state()),
     onLine: (line) => {
+      lastHeard = line;
+      saveTranscriptBackup(transcriber.snapshot());
       const event = wakeListener.feed(line);
       if (event?.kind === "ask") askColleagueFromCall(event);
       if (event) {
@@ -10346,12 +10468,34 @@ ${source}`;
     call.announceTranscribing(true);
     renderCall(call.state());
   }
+  (function offerLostTranscript(tries = 0) {
+    const backup = loadTranscriptBackup();
+    if (!backup || transcriber.state().running) return;
+    if (socket.readyState !== WebSocket.OPEN) {
+      if (tries < 20) setTimeout(() => offerLostTranscript(tries + 1), 3e3);
+      return;
+    }
+    const { title, content } = transcriptArtifact(backup);
+    if (!backup.lines.length) {
+      clearTranscriptBackup();
+      return;
+    }
+    if (window.confirm(`The page closed during a call; its transcript was saved on this device.
+
+${title} (${backup.lines.length} lines)
+
+Post it to #team now? Cancel keeps it for the next time.`)) {
+      socket.send(JSON.stringify({ type: "room_artifact", kind: "transcript", title: `${title} (recovered)`, content }));
+      clearTranscriptBackup();
+    }
+  })();
   async function finishTranscript() {
     call.announceTranscribing(false);
     const result = await transcriber.stop();
     if (!result) return;
     const { title, content } = transcriptArtifact(result);
     socket.send(JSON.stringify({ type: "room_artifact", kind: "transcript", title, content }));
+    clearTranscriptBackup();
   }
   var canBlurBackground = typeof WebAssembly === "object" && typeof Worker === "function" && typeof HTMLCanvasElement.prototype.captureStream === "function";
   var backgroundBlurModule = null;
@@ -10390,12 +10534,14 @@ ${source}`;
       throw err;
     }
   }
+  var onPhone = /iPhone|iPad|Android/.test(navigator.userAgent);
   var callNoisePreference = {
     get() {
       try {
-        return localStorage.getItem("callNoise") !== "0";
+        const stored = localStorage.getItem("callNoise");
+        return stored === null ? !onPhone : stored !== "0";
       } catch {
-        return true;
+        return !onPhone;
       }
     },
     set(on) {
@@ -10417,6 +10563,7 @@ ${source}`;
   window.addEventListener("pagehide", () => call.leave());
   document.addEventListener("visibilitychange", () => {
     if (/iPhone|iPad|Android/.test(navigator.userAgent)) call.setAway(document.visibilityState !== "visible");
+    if (document.visibilityState === "visible") call.refreshMicrophone();
     if (socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({ type: "visibility", visible: document.visibilityState === "visible" }));
     }
@@ -10727,11 +10874,11 @@ ${source}`;
     ].filter(Boolean);
     const stateName = preview.state === "closed" && preview.kind === "issue" && preview.reason === "not_planned" ? "Not planned" : GH_STATE_LABEL[preview.state] || preview.state;
     const tone = preview.state === "open" ? "open" : preview.state === "merged" ? "merged" : preview.state === "draft" || preview.reason === "not_planned" ? "muted" : preview.kind === "issue" ? "merged" : "closed";
-    const isOpen = preview.state === "open" || preview.state === "draft";
+    const isOpen2 = preview.state === "open" || preview.state === "draft";
     const toggleState = async () => {
       setBusy(true);
       setError(null);
-      const result = await githubAction(gref, { action: "state", state: isOpen ? "closed" : "open", reason: isOpen ? "completed" : null });
+      const result = await githubAction(gref, { action: "state", state: isOpen2 ? "closed" : "open", reason: isOpen2 ? "completed" : null });
       setBusy(false);
       if (result.error) setError(result.error);
       else githubPreviewChanged(gref, result.preview);
@@ -10754,7 +10901,7 @@ ${source}`;
       </span>
     </a>
     <div class="gh-card__actions">
-      ${preview.state !== "merged" ? m2`<button type="button" class="gh-card__action" disabled=${busy} onClick=${toggleState}>${busy ? "\u2026" : isOpen ? "Close" : "Reopen"}</button>` : null}
+      ${preview.state !== "merged" ? m2`<button type="button" class="gh-card__action" disabled=${busy} onClick=${toggleState}>${busy ? "\u2026" : isOpen2 ? "Close" : "Reopen"}</button>` : null}
       ${menuButton("labels", "Labels")}
       ${menuButton("assignees", "Assign")}
       ${menuButton("boards", "Board")}

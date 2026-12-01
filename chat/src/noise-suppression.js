@@ -42,6 +42,9 @@ export async function startNoiseSuppression(source, base = document.baseURI) {
   // silence; better to keep the plain microphone.
   if (context.state !== 'running') throw new Error('audio could not start');
 
+  // The phone's own noise reduction and volume control on top of this filter
+  // make a voice sound metallic; switch them off while the filter runs.
+  await source.applyConstraints({ noiseSuppression: false, autoGainControl: false }).catch(() => {});
   const input = context.createMediaStreamSource(new MediaStream([source]));
   const filter = new RnnoiseWorkletNode(context, { maxChannels: 1, wasmBinary });
   const output = context.createMediaStreamDestination();
@@ -52,6 +55,7 @@ export async function startNoiseSuppression(source, base = document.baseURI) {
   return {
     track,
     stop() {
+      source.applyConstraints({ noiseSuppression: true, autoGainControl: true }).catch(() => {});
       input.disconnect();
       filter.disconnect();
       filter.destroy();

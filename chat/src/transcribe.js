@@ -176,6 +176,12 @@ export function createTranscriber({ language = 'german', onChange, onLine } = {}
       for (const p of participants) attach(p.key, p.stream, p.name);
       for (const k of [...sources.keys()]) if (!keys.has(k)) detach(k);
     },
+    // What has been written down so far, same shape as stop() returns; for
+    // the backup that survives a crash of the page.
+    snapshot() {
+      if (!startedAt) return null;
+      return { startedAt, endedAt: Date.now(), model: modelName, lines: [...lines].sort((a, b) => a.at - b.at) };
+    },
     // Stops listening, waits for the pieces still queued, returns the lines.
     async stop() {
       if (!startedAt || stopping) return null;
@@ -189,6 +195,23 @@ export function createTranscriber({ language = 'german', onChange, onLine } = {}
       return result;
     },
   };
+}
+
+// A running transcript lives in the page's memory only. A copy goes to the
+// browser's own storage as it grows, so a page that dies in the middle of a
+// call does not take the transcript with it; the next start offers to post it.
+const BACKUP_KEY = 'callTranscriptBackup';
+export function saveTranscriptBackup(snapshot, storage = globalThis.localStorage) {
+  try { if (snapshot) storage.setItem(BACKUP_KEY, JSON.stringify(snapshot)); } catch { /* storage full or blocked */ }
+}
+export function loadTranscriptBackup(storage = globalThis.localStorage) {
+  try {
+    const value = JSON.parse(storage.getItem(BACKUP_KEY));
+    return value && Array.isArray(value.lines) && value.startedAt ? value : null;
+  } catch { return null; }
+}
+export function clearTranscriptBackup(storage = globalThis.localStorage) {
+  try { storage.removeItem(BACKUP_KEY); } catch { /* nothing to remove */ }
 }
 
 // The transcript as an artifact of the team room: a title for the card in

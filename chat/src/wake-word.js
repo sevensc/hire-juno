@@ -7,13 +7,18 @@
 // transcript line, so a greeting without a request waits for the same
 // speaker's next line.
 //
-// A request that is a complete sentence is sent at once. One that breaks
-// off ("... I want to make sure that") opens a collecting phase: everything
-// said in the call is gathered, from whoever says it, until somebody says
-// "<name> Ende" (sent) or "<name> abbrechen" (dropped), or five minutes go by
-// (dropped).
+// What follows the name is sent when the speaker pauses, with or without a
+// full stop (speech recognition often leaves it out). Only a request that is
+// plainly unfinished ("... I want to make sure that", ends in a comma, a
+// colon or a linking word) or that starts with "Diktat" opens a collecting
+// phase: everything said in the call is gathered, from whoever says it,
+// until somebody says "<name> Ende" (sent) or "<name> abbrechen" (dropped),
+// or five minutes go by (dropped).
 
-const GREETINGS = new Set(['hey', 'hay', 'hei', 'hi', 'hallo', 'ok', 'okay', 'okey', 'ey', 'he']);
+const GREETINGS = new Set(['hey', 'hay', 'hei', 'hej', 'hi', 'hallo', 'ok', 'okay', 'okey', 'ey', 'he', 'heya', 'heyy']);
+// A request that ends on one of these is not finished. (Not words that also
+// end a finished command: "... an", "... auf", "... das", "... so".)
+const LINKING = new Set(['dass', 'und', 'oder', 'aber', 'weil', 'damit', 'denn', 'sondern', 'wenn', 'ob', 'sowie', 'that', 'and', 'or', 'but', 'because', 'if', 'then', 'to', 'for', 'of', 'the', 'a', 'ein', 'eine', 'einen', 'der', 'die', 'den', 'dem']);
 const MIN_REQUEST_WORDS = 2;
 
 function plain(text) {
@@ -41,8 +46,14 @@ function colleagueFor(word, colleagues) {
   const names = colleagues.map((c) => ({ colleague: c, name: plain(String(c.name || '').split(/\s+/)[0]) })).filter((n) => n.name);
   const exact = names.filter((n) => n.name === word);
   if (exact.length) return exact.length === 1 ? exact[0].colleague : null;
-  const near = names.filter((n) => n.name.length >= 5 && distance(n.name, word) <= 1);
-  return near.length === 1 ? near[0].colleague : null;
+  // One slip, then two for a longer name ("Antonio" for "Anton"); only when
+  // exactly one colleague comes into question.
+  for (const [slack, minLength] of [[1, 5], [2, 5]]) {
+    const near = names.filter((n) => n.name.length >= minLength && distance(n.name, word) <= slack);
+    if (near.length === 1) return near[0].colleague;
+    if (near.length > 1) return null;
+  }
+  return null;
 }
 
 // { colleague, request } when the text holds a greeting and a colleague's
@@ -50,7 +61,17 @@ function colleagueFor(word, colleagues) {
 export function findWake(text, colleagues) {
   const words = [...String(text).matchAll(/[\p{L}]+/gu)];
   for (let i = 0; i + 1 < words.length; i += 1) {
-    if (!GREETINGS.has(plain(words[i][0]))) continue;
+    const first = plain(words[i][0]);
+    // "Heyanton": greeting and name run together.
+    const joined = [...GREETINGS].find((g) => g.length >= 2 && first.length > g.length + 2 && first.startsWith(g));
+    if (joined && i >= 0) {
+      const merged = colleagueFor(first.slice(joined.length), colleagues);
+      if (merged) {
+        const end = words[i].index + words[i][0].length;
+        return { colleague: merged, request: String(text).slice(end).replace(/^[\s,.:;!?–—-]+/, '').trim() };
+      }
+    }
+    if (!GREETINGS.has(first)) continue;
     const colleague = colleagueFor(plain(words[i + 1][0]), colleagues);
     if (!colleague) continue;
     const end = words[i + 1].index + words[i + 1][0].length;
@@ -60,7 +81,14 @@ export function findWake(text, colleagues) {
 }
 
 const wordCount = (text) => (text.match(/[\p{L}\p{N}]+/gu) || []).length;
-const isComplete = (text) => wordCount(text) >= MIN_REQUEST_WORDS && /[.!?…]["')»“”]*\s*$/u.test(text.trim());
+// Plainly unfinished: ends in a comma, colon, dash or ellipsis, or on a linking word.
+function isOpen(text) {
+  const t = text.trim();
+  if (/[,:;–—-]$|…$|\.\.\.$/u.test(t)) return true;
+  if (/[.!?]["')»“”]*$/u.test(t)) return false;
+  const last = [...t.matchAll(/[\p{L}]+/gu)].pop();
+  return Boolean(last) && LINKING.has(plain(last[0]));
+}
 
 const END_WORDS = new Set(['ende', 'end']);
 const CANCEL_WORDS = new Set(['abbrechen', 'abbruch', 'stopp', 'stop']);
@@ -89,8 +117,10 @@ export function createWakeListener({ colleagues, now = Date.now, followUpMs = 20
   const ask = (speaker, colleague, parts) => ({ kind: 'ask', speaker, colleague, request: parts.join('\n') });
 
   function begin(speaker, colleague, text, t) {
-    if (isComplete(text)) return ask(speaker, colleague, [text]);
-    session = { speaker, colleague, parts: text ? [text] : [], since: t };
+    const dictation = /^diktat\b[\s,.:;!?–—-]*/iu.exec(text);
+    const request = dictation ? text.slice(dictation[0].length).trim() : text;
+    if (!dictation && request && !isOpen(request)) return ask(speaker, colleague, [request]);
+    session = { speaker, colleague, parts: request ? [request] : [], since: t };
     return { kind: 'listening', speaker, colleague };
   }
 
@@ -124,7 +154,7 @@ export function createWakeListener({ colleagues, now = Date.now, followUpMs = 20
         waiting.delete(speaker);
         const closing = findClosing(wake.request, wake.colleague);
         if (closing) return closing.kind === 'end' && closing.before ? ask(speaker, wake.colleague, [closing.before]) : null;
-        if (wordCount(wake.request) < MIN_REQUEST_WORDS) {
+        if (wordCount(wake.request) < MIN_REQUEST_WORDS && !/^diktat\b/iu.test(wake.request)) {
           waiting.set(speaker, { colleague: wake.colleague, request: wake.request, since: t });
           return null;
         }

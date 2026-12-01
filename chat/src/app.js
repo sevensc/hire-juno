@@ -24,7 +24,7 @@ import { limitNoticeText } from './limit-notice.js';
 import { applyTheme, readThemePreference, writeThemePreference } from './theme.js';
 import { createCallController } from './call.js';
 import { plainTextField } from './plain-field.js';
-import { createTranscriber, transcriptArtifact } from './transcribe.js';
+import { createTranscriber, transcriptArtifact, saveTranscriptBackup, loadTranscriptBackup, clearTranscriptBackup } from './transcribe.js';
 import { createWakeListener } from './wake-word.js';
 
 const paneEl = document.getElementById('pane');
@@ -4034,6 +4034,15 @@ function callTile(keyName, stream, label, { mirrored = false, muted = false, scr
     video.setAttribute('playsinline', '');
     const caption = document.createElement('figcaption');
     tile.append(video, caption);
+    // The picture's real size next to the name: a stretched picture can then
+    // be told from a picture that arrives that way.
+    const showSize = () => {
+      const size = video.videoWidth ? ` · ${video.videoWidth}×${video.videoHeight}` : '';
+      caption.textContent = `${tile.dataset.label || ''}${size}`;
+    };
+    video.addEventListener('loadedmetadata', showSize);
+    video.addEventListener('resize', showSize);
+    tile.showSize = showSize;
     callVideos.set(keyName, tile);
   }
   const video = tile.querySelector('video');
@@ -4048,7 +4057,8 @@ function callTile(keyName, stream, label, { mirrored = false, muted = false, scr
   // A shared screen is shown whole, not cropped to fill the tile.
   video.classList.toggle('call-tile__video--screen', screen);
   if (stream && video.srcObject !== stream) video.srcObject = stream;
-  tile.querySelector('figcaption').textContent = label;
+  tile.dataset.label = label;
+  tile.showSize();
   return tile;
 }
 
@@ -4336,6 +4346,7 @@ function renderCall(state) {
     state.peers.length ? '' : 'Waiting for the others to join…',
     big ? 'Tap the big picture to go back to all.' : state.peers.length ? 'Tap a picture to make it big.' : '',
     ts.running ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ''}). Say "Hey <name>" and a request to ask a colleague in #team.` : '',
+    ts.running && lastHeard ? `Heard: ${lastHeard.speaker}: ${lastHeard.text.length > 90 ? `${lastHeard.text.slice(0, 90)}…` : lastHeard.text}` : '',
     wakeListener.active() ? `${wakeListener.active().colleague.name} is listening to ${wakeListener.active().speaker}. Say "${wakeListener.active().colleague.name} Ende" to send, "${wakeListener.active().colleague.name} abbrechen" to drop it.` : '',
     others.length ? `Transcription running (${others.join(', ')}).` : '',
   ].filter(Boolean).join(' ');
@@ -4734,6 +4745,9 @@ document.addEventListener('keydown', (event) => {
 // While a transcript runs, "Hey <name>, ..." in the call is a request to that
 // colleague: it is posted to #team as a message to her, with the last minutes
 // of the call as background (see wake-word.js).
+// The last line the speech recognition wrote, shown in the call so a
+// misheard "Hey <name>" can be seen.
+let lastHeard = null;
 const wakeListener = createWakeListener({ colleagues: () => colleaguesList });
 function askColleagueFromCall({ speaker, colleague, request }) {
   if (socket.readyState !== WebSocket.OPEN) return;
@@ -4748,6 +4762,8 @@ function askColleagueFromCall({ speaker, colleague, request }) {
 const transcriber = createTranscriber({
   onChange: () => renderCall(call.state()),
   onLine: (line) => {
+    lastHeard = line;
+    saveTranscriptBackup(transcriber.snapshot());
     const event = wakeListener.feed(line);
     if (event?.kind === 'ask') askColleagueFromCall(event);
     if (event) {
@@ -4777,6 +4793,23 @@ async function toggleTranscript() {
   renderCall(call.state());
 }
 
+// A transcript the page lost when it died during a call: offered once the
+// chat is connected. Cancel keeps it for the next start.
+(function offerLostTranscript(tries = 0) {
+  const backup = loadTranscriptBackup();
+  if (!backup || transcriber.state().running) return;
+  if (socket.readyState !== WebSocket.OPEN) {
+    if (tries < 20) setTimeout(() => offerLostTranscript(tries + 1), 3000);
+    return;
+  }
+  const { title, content } = transcriptArtifact(backup);
+  if (!backup.lines.length) { clearTranscriptBackup(); return; }
+  if (window.confirm(`The page closed during a call; its transcript was saved on this device.\n\n${title} (${backup.lines.length} lines)\n\nPost it to #team now? Cancel keeps it for the next time.`)) {
+    socket.send(JSON.stringify({ type: 'room_artifact', kind: 'transcript', title: `${title} (recovered)`, content }));
+    clearTranscriptBackup();
+  }
+})();
+
 // Posts the transcript to the team room and tells the call it ended.
 async function finishTranscript() {
   call.announceTranscribing(false);
@@ -4784,6 +4817,7 @@ async function finishTranscript() {
   if (!result) return;
   const { title, content } = transcriptArtifact(result);
   socket.send(JSON.stringify({ type: 'room_artifact', kind: 'transcript', title, content }));
+  clearTranscriptBackup();
 }
 
 // The blur is its own file, loaded the first time somebody turns it on.
@@ -4824,9 +4858,15 @@ async function loadNoiseFilter(track) {
     throw err;
   }
 }
+// On unless the person turned it off; on a phone it starts off, until the
+// person turns it on (the filter can sound broken on a phone outdoors).
+const onPhone = /iPhone|iPad|Android/.test(navigator.userAgent);
 const callNoisePreference = {
   get() {
-    try { return localStorage.getItem('callNoise') !== '0'; } catch { return true; }
+    try {
+      const stored = localStorage.getItem('callNoise');
+      return stored === null ? !onPhone : stored !== '0';
+    } catch { return !onPhone; }
   },
   set(on) {
     try { localStorage.setItem('callNoise', on ? '1' : '0'); } catch { /* not remembered */ }
@@ -4848,6 +4888,7 @@ document.addEventListener('visibilitychange', () => {
   // Only a phone stops the camera in the background; on a computer the
   // picture goes on (as in other call apps), so nothing to tell the others.
   if (/iPhone|iPad|Android/.test(navigator.userAgent)) call.setAway(document.visibilityState !== 'visible');
+  if (document.visibilityState === 'visible') call.refreshMicrophone();
   if (socket.readyState === WebSocket.OPEN) {
     socket.send(JSON.stringify({ type: 'visibility', visible: document.visibilityState === 'visible' }));
   }

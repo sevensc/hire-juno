@@ -85,14 +85,14 @@ test('a request that breaks off collects everything until "<name> Ende"', () => 
 
 test('the closing words may stand after the last words of the same line, or the other way round', () => {
   const listener = createWakeListener({ colleagues: () => team });
-  listener.feed({ speaker: 'Jonas', text: 'Hey Anton, schreib auf, dass wir' });
+  listener.feed({ speaker: 'Jonas', text: 'Hey Anton, Diktat: schreib auf, dass wir' });
   const done = listener.feed({ speaker: 'Jonas', text: 'das Netz prüfen müssen. Ende Anton.' });
   assert.equal(done.request, 'schreib auf, dass wir\ndas Netz prüfen müssen');
 });
 
 test('"<name> abbrechen" drops what was collected', () => {
   const listener = createWakeListener({ colleagues: () => team });
-  listener.feed({ speaker: 'Jonas', text: 'Hey Anton, schreib auf, dass wir' });
+  listener.feed({ speaker: 'Jonas', text: 'Hey Anton, Diktat: schreib auf, dass wir' });
   assert.equal(listener.feed({ speaker: 'Jonas', text: 'Anton, abbrechen.' }).kind, 'cancelled');
   assert.equal(listener.active(), null);
   assert.equal(listener.feed({ speaker: 'Jonas', text: 'Anton Ende.' }), null);
@@ -101,7 +101,7 @@ test('"<name> abbrechen" drops what was collected', () => {
 test('a collecting phase that is never closed ends after five minutes', () => {
   let now = 0;
   const listener = createWakeListener({ colleagues: () => team, now: () => now });
-  listener.feed({ speaker: 'Jonas', text: 'Hey Anton, schreib auf, dass wir' });
+  listener.feed({ speaker: 'Jonas', text: 'Hey Anton, Diktat: schreib auf, dass wir' });
   now += 6 * 60 * 1000;
   assert.equal(listener.active(), null);
   assert.equal(listener.feed({ speaker: 'Jonas', text: 'Anton Ende.' }), null);
@@ -109,7 +109,7 @@ test('a collecting phase that is never closed ends after five minutes', () => {
 
 test('another colleague\'s name does not close the phase, a spoken "Ende" without the name neither', () => {
   const listener = createWakeListener({ colleagues: () => team });
-  listener.feed({ speaker: 'Jonas', text: 'Hey Anton, schreib auf, dass wir' });
+  listener.feed({ speaker: 'Jonas', text: 'Hey Anton, Diktat: schreib auf, dass wir' });
   assert.equal(listener.feed({ speaker: 'Jonas', text: 'Ines Ende.' }), null);
   assert.equal(listener.feed({ speaker: 'Jonas', text: 'Am Ende des Tages' }), null);
   assert.equal(listener.active().colleague.id, 'anton');
@@ -118,5 +118,30 @@ test('another colleague\'s name does not close the phase, a spoken "Ende" withou
 test('a greeting alone followed by an unfinished sentence opens the collecting phase', () => {
   const listener = createWakeListener({ colleagues: () => team });
   assert.equal(listener.feed({ speaker: 'Jonas', text: 'Hey Anton.' }), null);
-  assert.equal(listener.feed({ speaker: 'Jonas', text: 'Schreib bitte auf, dass wir' }).kind, 'listening');
+  assert.equal(listener.feed({ speaker: 'Jonas', text: 'Schreib bitte auf, dass' }).kind, 'listening');
+});
+
+test('a request without a full stop is sent when the speaker pauses', () => {
+  for (const text of ['Hey Anton, lege ein Ticket an', 'Hey Anton lege bitte ein Ticket dafür an', 'Hey Anton, wie ist der Stand']) {
+    const listener = createWakeListener({ colleagues: () => team });
+    assert.equal(listener.feed({ speaker: 'Jonas', text }).kind, 'ask', text);
+  }
+});
+
+test('a request that is plainly unfinished, or starts with "Diktat", collects', () => {
+  for (const text of ['Hey Anton, schreib auf, dass', 'Hey Anton, mach drei Punkte:', 'Hey Anton, wir brauchen und', 'Hey Anton, Diktat', 'Hey Anton, Diktat. Wir brauchen drei Punkte']) {
+    const listener = createWakeListener({ colleagues: () => team });
+    assert.equal(listener.feed({ speaker: 'Jonas', text }).kind, 'listening', text);
+  }
+  const listener = createWakeListener({ colleagues: () => team });
+  listener.feed({ speaker: 'Jonas', text: 'Hey Anton, Diktat. Wir brauchen drei Punkte' });
+  assert.equal(listener.feed({ speaker: 'Jonas', text: 'Anton Ende' }).request, 'Wir brauchen drei Punkte');
+});
+
+test('common misspellings of a greeting and a name still count', () => {
+  assert.equal(findWake('Hey Antonio, lege ein Ticket an', team).colleague.id, 'anton');
+  assert.equal(findWake('Heyanton lege ein Ticket an', team).colleague.id, 'anton');
+  assert.equal(findWake('Hej Anton, lege ein Ticket an', team).colleague.id, 'anton');
+  assert.equal(findWake('Heyanton lege ein Ticket an', team).request, 'lege ein Ticket an');
+  assert.equal(findWake('Hey Antonio, was gibt es', [{ id: 'anton', name: 'Anton' }, { id: 'Antonius', name: 'Antonius' }]), null);
 });
