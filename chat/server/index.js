@@ -1484,7 +1484,9 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
     // instead. `reaction`: a quick reaction key (see reactions.js).
     // `attachments`: pictures as the browser sends them ({ name, mimeType,
     // data }); the room keeps them, mentioned colleagues get them too.
-    const postToRoom = async (text, { replyTo = null, reaction = null, attachments = [] } = {}) => {
+    // `callContext`: for a request spoken in a call, the last minutes of the
+    // transcript; it goes to the colleague with the request and is not stored.
+    const postToRoom = async (text, { replyTo = null, reaction = null, attachments = [], callContext = '' } = {}) => {
       // Waits for the room's echo: the person's message reaches the tabs
       // before a colleague starts typing, else it would look like it was
       // written during her answer (and be shown below it, as waiting).
@@ -1534,6 +1536,9 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
           `${OPERATOR_NAME} mentioned you; your reply is posted to the room for everyone. ` +
           `Only answer what you were asked.]\n` +
           (context ? `${context}\n` : '') +
+          (callContext
+            ? `[The request below was spoken in a video call and written down by speech recognition, so wording may be off. The last minutes of the call:\n${callContext}]\n`
+            : '') +
           `[Team room] ${OPERATOR_NAME}${answered ? replyNote({ ...answered, excerpt: excerptOf(answered.text) }) : ''}: ${text}` +
           (hint ? `\n[${hint}]` : '');
         broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'channel_typing', active: true });
@@ -2624,7 +2629,8 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
             const attachments = (Array.isArray(payload.attachments) ? payload.attachments : [])
               .filter((a) => a && ATTACHMENT_MIME_TYPES.includes(a.mimeType) && typeof a.data === 'string')
               .map((a) => ({ name: typeof a.name === 'string' ? a.name : 'image', mimeType: a.mimeType, data: a.data }));
-            if (text || attachments.length) await postToRoom(text, { replyTo, reaction: payload.reaction, attachments });
+            const callContext = typeof payload.callContext === 'string' ? payload.callContext.slice(-4000) : '';
+            if (text || attachments.length) await postToRoom(text, { replyTo, reaction: payload.reaction, attachments, callContext });
             return;
           }
 

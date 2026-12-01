@@ -25,6 +25,7 @@ import { applyTheme, readThemePreference, writeThemePreference } from './theme.j
 import { createCallController } from './call.js';
 import { plainTextField } from './plain-field.js';
 import { createTranscriber, transcriptArtifact } from './transcribe.js';
+import { createWakeListener } from './wake-word.js';
 
 const paneEl = document.getElementById('pane');
 const paneHeaderEl = document.getElementById('pane-header');
@@ -4334,7 +4335,7 @@ function renderCall(state) {
   status.textContent = [
     state.peers.length ? '' : 'Waiting for the others to join…',
     big ? 'Tap the big picture to go back to all.' : state.peers.length ? 'Tap a picture to make it big.' : '',
-    ts.running ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ''}).` : '',
+    ts.running ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ''}). Say "Hey <name>" and a request to ask a colleague in #team.` : '',
     others.length ? `Transcription running (${others.join(', ')}).` : '',
   ].filter(Boolean).join(' ');
   callOverlayEl.replaceChildren(stage, status, controls);
@@ -4729,7 +4730,27 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !artifactViewerEl.hidden) closeArtifact();
 });
 
-const transcriber = createTranscriber({ onChange: () => renderCall(call.state()) });
+// While a transcript runs, "Hey <name>, ..." in the call is a request to that
+// colleague: it is posted to #team as a message to her, with the last minutes
+// of the call as background (see wake-word.js).
+const wakeListener = createWakeListener({ colleagues: () => colleaguesList });
+function askColleagueFromCall({ speaker, colleague, request }) {
+  if (socket.readyState !== WebSocket.OPEN) return;
+  socket.send(JSON.stringify({
+    type: 'channel_message',
+    channelId: 'team-room',
+    text: `${speaker} (in the call): @${colleague.id} ${request}`,
+    attachments: [],
+    callContext: transcriber.recent(3 * 60 * 1000),
+  }));
+}
+const transcriber = createTranscriber({
+  onChange: () => renderCall(call.state()),
+  onLine: (line) => {
+    const command = wakeListener.feed(line);
+    if (command) askColleagueFromCall(command);
+  },
+});
 let transcriptChannelId = null;
 
 async function toggleTranscript() {

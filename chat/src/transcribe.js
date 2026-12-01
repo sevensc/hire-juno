@@ -28,7 +28,7 @@ export function cleanPiece(text) {
   return kept.join(' ');
 }
 
-export function createTranscriber({ language = 'german', onChange } = {}) {
+export function createTranscriber({ language = 'german', onChange, onLine } = {}) {
   let worker = null;
   let ready = null;
   let device = null;
@@ -83,7 +83,9 @@ export function createTranscriber({ language = 'german', onChange } = {}) {
       lastMs = msg.ms;
       const text = cleanPiece(msg.text);
       if (meta && text) {
-        lines.push({ at: meta.at, speaker: meta.speaker, text });
+        const line = { at: meta.at, speaker: meta.speaker, text };
+        lines.push(line);
+        onLine?.(line);
       }
     }
     pump();
@@ -155,6 +157,12 @@ export function createTranscriber({ language = 'german', onChange } = {}) {
 
   return {
     state,
+    // The last minutes of the call as plain text, one line per piece spoken.
+    recent(ms, maxChars = 4000) {
+      const since = Date.now() - ms;
+      const text = [...lines].filter((l) => l.at >= since).sort((a, b) => a.at - b.at).map((l) => `${l.speaker}: ${l.text}`).join('\n');
+      return text.length > maxChars ? text.slice(-maxChars) : text;
+    },
     async start() {
       await loadWorker();
       startedAt = Date.now();
