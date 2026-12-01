@@ -4336,6 +4336,7 @@ function renderCall(state) {
     state.peers.length ? '' : 'Waiting for the others to join…',
     big ? 'Tap the big picture to go back to all.' : state.peers.length ? 'Tap a picture to make it big.' : '',
     ts.running ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ''}). Say "Hey <name>" and a request to ask a colleague in #team.` : '',
+    wakeListener.active() ? `${wakeListener.active().colleague.name} is listening to ${wakeListener.active().speaker}. Say "${wakeListener.active().colleague.name} Ende" to send, "${wakeListener.active().colleague.name} abbrechen" to drop it.` : '',
     others.length ? `Transcription running (${others.join(', ')}).` : '',
   ].filter(Boolean).join(' ');
   callOverlayEl.replaceChildren(stage, status, controls);
@@ -4747,8 +4748,13 @@ function askColleagueFromCall({ speaker, colleague, request }) {
 const transcriber = createTranscriber({
   onChange: () => renderCall(call.state()),
   onLine: (line) => {
-    const command = wakeListener.feed(line);
-    if (command) askColleagueFromCall(command);
+    const event = wakeListener.feed(line);
+    if (event?.kind === 'ask') askColleagueFromCall(event);
+    if (event) {
+      renderCall(call.state());
+      // The collecting phase closes by itself after a while; show that too.
+      if (event.kind === 'listening') setTimeout(() => renderCall(call.state()), 5 * 60 * 1000 + 1000);
+    }
   },
 });
 let transcriptChannelId = null;
