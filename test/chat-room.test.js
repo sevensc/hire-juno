@@ -362,3 +362,22 @@ test('room replies keep what they answer; reactions are one per person, the same
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('a transcript is read only when it holds speech', async () => {
+  const { transcriptWorthReading, transcriptPrompt, TRANSCRIPT_READER } = await import('../chat/server/room.js');
+  assert.equal(TRANSCRIPT_READER, 'curator');
+  const empty = '# Call transcript 01.12.2026, 20:00–20:01\n\nSpeakers: – · Recognised with m on the device that recorded it\n\nNothing was recognised.\n';
+  assert.equal(transcriptWorthReading(empty), false);
+  const lines = ['# T', '', 'Speakers: A', '', '**A** (20:00)', 'eins', 'zwei', 'drei', '**B** (20:01)', 'vier', 'fünf'].join('\n');
+  assert.equal(transcriptWorthReading(lines), true);
+  assert.equal(transcriptWorthReading('# T\n\n**A** (20:00)\neins\nzwei\n'), false);
+});
+
+test('the prompt tells the curator to ask first and cuts a very long transcript', async () => {
+  const { transcriptPrompt } = await import('../chat/server/room.js');
+  const prompt = transcriptPrompt({ operator: 'Ana', people: 'Ana, Ben', title: 'Call transcript', content: 'x'.repeat(50000) });
+  assert.match(prompt, /Soll ich mich darum kümmern\?/);
+  assert.match(prompt, /Change nothing yet/);
+  assert.match(prompt, /cut here/);
+  assert.ok(prompt.length < 42000);
+});

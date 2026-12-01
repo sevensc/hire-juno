@@ -74,7 +74,7 @@ import { connectRoom } from './roomClient.js';
 import { reactionHint } from './reactions.js';
 import { createPusher } from './pushNotify.js';
 import { turnIceServers } from './turn.js';
-import { ROOM_CHANNEL_ID, TEAM_NOTIFY_MODES, excerptOf, mentionsPerson, replyNote, roomContextLines, roomMentions, roomRow, shouldNotify } from './room.js';
+import { ROOM_CHANNEL_ID, TEAM_NOTIFY_MODES, TRANSCRIPT_READER, excerptOf, mentionsPerson, replyNote, roomContextLines, roomMentions, roomRow, shouldNotify, transcriptPrompt, transcriptWorthReading } from './room.js';
 
 // One colleague can now have several independent, parallel
 // conversations running at once (e.g. one session per topic) — each is its own adapter
@@ -1476,6 +1476,55 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
     setTimeout(checkFinishedWorktrees, 60 * 1000).unref?.();
     setInterval(checkFinishedWorktrees, 5 * 60 * 1000).unref?.();
 
+    // One turn of a colleague in the room, on this person's account; her
+    // reply goes to the room labelled as hers.
+    const runRoomTurn = async (colleagueId, prompt, attachments = []) => {
+      if (handovers.has(adapterKey(colleagueId, DEFAULT_SESSION_ID))) return;
+      const colleague = readRoster(targetDir).find((c) => c.id === colleagueId);
+      const adapter = adapterFor(colleagueId, ROOM_CHANNEL_ID);
+      if (!adapter || !colleague) return;
+      const key = adapterKey(colleagueId, ROOM_CHANNEL_ID);
+      adapter.onUpdate = (update) => {
+        if (update.type === 'limit_notice') {
+          broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, ...takeLimitNotice(update) });
+          return;
+        }
+        if (update.type === 'message') {
+          roomConnection.post(update.text, { id: colleague.id, name: colleague.name });
+          return;
+        }
+        if (update.type.startsWith('subagent_') || update.type === 'message_read') return;
+        recordStats(colleagueStats, key, update);
+        rememberStats(key, update);
+        broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, ...update });
+      };
+      adapter.onPermissionRequest = (request) => {
+        const via = permissions.decide(key, request.toolName);
+        if (via) return Promise.resolve({ allow: true, via });
+        return new Promise((resolve) => {
+          const requestId = randomUUID();
+          pendingPermissions.set(requestId, { resolve });
+          broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'permission_request', requestId, ...request });
+        });
+      };
+      broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'channel_typing', active: true });
+      try {
+        await adapter.sendMessage(prompt, attachments);
+      } finally {
+        broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'channel_typing', active: false });
+      }
+    };
+
+    // A call transcript has just been posted: the wiki curator reads it, says
+    // what is worth keeping and asks before she does anything.
+    const handleTranscript = (title, content) => {
+      if (!transcriptWorthReading(content)) return;
+      const curator = readRoster(targetDir).find((c) => c.id === TRANSCRIPT_READER);
+      if (!curator) return;
+      const people = roomState.members.map((m) => m.name).join(', ');
+      runRoomTurn(curator.id, transcriptPrompt({ operator: OPERATOR_NAME, people, title, content })).catch(() => {});
+    };
+
     // The person's own message in the room: posted there (it comes back as
     // the room's echo, which is what the tabs show), then every colleague it
     // @mentions answers from this instance.
@@ -1501,34 +1550,6 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
       if (replyColleague && roster.some((c) => c.id === replyColleague) && !targets.includes(replyColleague)) targets.push(replyColleague);
       const hint = reactionHint(reaction);
       for (const colleagueId of targets) {
-        if (handovers.has(adapterKey(colleagueId, DEFAULT_SESSION_ID))) continue;
-        const colleague = roster.find((c) => c.id === colleagueId);
-        const adapter = adapterFor(colleagueId, ROOM_CHANNEL_ID);
-        if (!adapter || !colleague) continue;
-        const key = adapterKey(colleagueId, ROOM_CHANNEL_ID);
-        adapter.onUpdate = (update) => {
-          if (update.type === 'limit_notice') {
-            broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, ...takeLimitNotice(update) });
-            return;
-          }
-          if (update.type === 'message') {
-            roomConnection.post(update.text, { id: colleague.id, name: colleague.name });
-            return;
-          }
-          if (update.type.startsWith('subagent_') || update.type === 'message_read') return;
-          recordStats(colleagueStats, key, update);
-          rememberStats(key, update);
-          broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, ...update });
-        };
-        adapter.onPermissionRequest = (request) => {
-          const via = permissions.decide(key, request.toolName);
-          if (via) return Promise.resolve({ allow: true, via });
-          return new Promise((resolve) => {
-            const requestId = randomUUID();
-            pendingPermissions.set(requestId, { resolve });
-            broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'permission_request', requestId, ...request });
-          });
-        };
         const people = roomState.members.map((m) => m.name).join(', ');
         const context = roomContextLines(roomState.messages.slice(-12, -1));
         const prompt =
@@ -1541,12 +1562,7 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
             : '') +
           `[Team room] ${OPERATOR_NAME}${answered ? replyNote({ ...answered, excerpt: excerptOf(answered.text) }) : ''}: ${text}` +
           (hint ? `\n[${hint}]` : '');
-        broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'channel_typing', active: true });
-        try {
-          await adapter.sendMessage(prompt, attachments);
-        } finally {
-          broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'channel_typing', active: false });
-        }
+        await runRoomTurn(colleagueId, prompt, attachments);
       }
     };
 
@@ -2028,6 +2044,7 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
           if (payload.type === 'room_artifact') {
             if (roomConnection && typeof payload.title === 'string' && typeof payload.content === 'string') {
               roomConnection.postArtifact(payload.kind, payload.title, payload.content);
+              if (payload.kind === 'transcript') handleTranscript(payload.title, payload.content);
             }
             return;
           }

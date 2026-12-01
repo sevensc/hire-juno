@@ -4014,6 +4014,8 @@ const callVideos = new Map(); // participant key -> <video>
 let callSpotlight = null; // participant key shown big, picked by a click
 let callMinimized = false; // the call as a small window in the corner
 let callPipWindow = null; // the call in its own always-on-top window (Document Picture-in-Picture)
+let callPopWindow = null; // the call in a window of its own, like a pop-out in other call apps
+let callPopRoot = null; // the element in that window that holds the call
 
 function roomMemberName(memberId) {
   for (const channel of channelsById.values()) {
@@ -4093,6 +4095,44 @@ async function togglePictureInPicture() {
 // The small window with everyone in it: Chromium browsers can put any
 // part of a page in an always-on-top window (Document Picture-in-Picture);
 // elsewhere only one video can float, the main one.
+// The whole call, with every button, in an ordinary browser window that can
+// be moved and resized (any browser); the page keeps showing the chat.
+function openCallPopout() {
+  if (callPopWindow && !callPopWindow.closed) { callPopWindow.focus(); return; }
+  const win = window.open('', 'hire-juno-call', 'popup=yes,width=1000,height=680');
+  if (!win) {
+    callPopupBlocked = true;
+    renderCall(call.state());
+    return;
+  }
+  callPopupBlocked = false;
+  callPipWindow?.close();
+  win.document.title = 'Call';
+  win.document.body.style.margin = '0';
+  for (const node of document.querySelectorAll('link[rel="stylesheet"], style')) {
+    const copy = node.cloneNode(true);
+    if (copy.tagName === 'LINK') copy.href = node.href;
+    win.document.head.appendChild(copy);
+  }
+  const theme = document.documentElement.getAttribute('data-theme');
+  if (theme) win.document.documentElement.setAttribute('data-theme', theme);
+  const root = win.document.createElement('div');
+  root.id = 'call-overlay';
+  win.document.body.appendChild(root);
+  callPopWindow = win;
+  callPopRoot = root;
+  // Closing the window brings the call back into the page.
+  win.addEventListener('pagehide', () => {
+    if (callPopWindow !== win) return;
+    callPopWindow = null;
+    callPopRoot = null;
+    renderCall(call.state());
+  });
+  renderCall(call.state());
+}
+window.addEventListener('pagehide', () => callPopWindow?.close());
+let callPopupBlocked = false;
+
 async function openCallWindow() {
   if (callPipWindow) return;
   if (!window.documentPictureInPicture) {
@@ -4173,6 +4213,9 @@ function renderCall(state) {
   if (!state.joined) {
     callPipWindow?.close();
     callPipWindow = null;
+    callPopWindow?.close();
+    callPopWindow = null;
+    callPopRoot = null;
     callOverlayEl.innerHTML = '';
     callVideos.clear();
     return;
@@ -4247,6 +4290,7 @@ function renderCall(state) {
     if (transcriber.state().running) await finishTranscript();
     callMinimized = false;
     callPipWindow?.close();
+    callPopWindow?.close();
     call.leave();
   };
 
@@ -4279,8 +4323,9 @@ function renderCall(state) {
   }
 
   // Minimized: one small window in the corner, the chat stays usable.
-  callOverlayEl.classList.toggle('call-overlay--mini', callMinimized);
-  if (callMinimized) {
+  const inPop = Boolean(callPopWindow && !callPopWindow.closed && callPopRoot);
+  callOverlayEl.classList.toggle('call-overlay--mini', callMinimized && !inPop);
+  if (callMinimized && !inPop) {
     const expand = () => { callMinimized = false; renderCall(call.state()); };
     const bar = document.createElement('div');
     bar.className = 'call-mini__bar';
@@ -4315,8 +4360,13 @@ function renderCall(state) {
   const pipAvailable = Boolean(window.documentPictureInPicture)
     || Boolean(pipVideo && (document.pictureInPictureEnabled || pipVideo.webkitSupportsPresentationMode?.('picture-in-picture')));
   controls.append(
-    control('Minimize', true, () => { callMinimized = true; renderCall(call.state()); }),
-    ...(pipAvailable ? [control('Small window', true, () => openCallWindow())] : []),
+    ...(inPop
+      ? [control('Back to page', true, () => callPopWindow?.close())]
+      : [
+        control('Minimize', true, () => { callMinimized = true; renderCall(call.state()); }),
+        control('Pop out', true, () => openCallPopout()),
+      ]),
+    ...(pipAvailable && !inPop ? [control('Small window', true, () => openCallWindow())] : []),
     control(state.micOn ? 'Mute' : 'Unmute', state.micOn, () => call.toggleMic()),
     control(state.camOn ? 'Camera off' : 'Camera on', state.camOn, () => call.toggleCam()),
     ...(state.canFilterNoise ? [noiseControl(state)] : []),
@@ -4349,8 +4399,15 @@ function renderCall(state) {
     ts.running && lastHeard ? `Heard: ${lastHeard.speaker}: ${lastHeard.text.length > 90 ? `${lastHeard.text.slice(0, 90)}…` : lastHeard.text}` : '',
     wakeListener.active() ? `${wakeListener.active().colleague.name} is listening to ${wakeListener.active().speaker}. Say "${wakeListener.active().colleague.name} Ende" to send, "${wakeListener.active().colleague.name} abbrechen" to drop it.` : '',
     others.length ? `Transcription running (${others.join(', ')}).` : '',
+    callPopupBlocked ? 'The browser blocked the new window. Allow pop-ups for this page and try again.' : '',
   ].filter(Boolean).join(' ');
-  callOverlayEl.replaceChildren(stage, status, controls);
+  if (inPop) {
+    callPopRoot.replaceChildren(stage, status, controls);
+    callOverlayEl.hidden = true;
+    callOverlayEl.replaceChildren();
+  } else {
+    callOverlayEl.replaceChildren(stage, status, controls);
+  }
   resumeCallVideos(tiles);
 }
 
