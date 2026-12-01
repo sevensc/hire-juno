@@ -9782,6 +9782,8 @@
   var callSpotlight = null;
   var callMinimized = false;
   var callPipWindow = null;
+  var callPopWindow = null;
+  var callPopRoot = null;
   function roomMemberName(memberId) {
     for (const channel of channelsById.values()) {
       const member = channel.room?.members?.find((m4) => m4.id === memberId);
@@ -9841,6 +9843,43 @@
     } catch {
     }
   }
+  function openCallPopout() {
+    if (callPopWindow && !callPopWindow.closed) {
+      callPopWindow.focus();
+      return;
+    }
+    const win = window.open("", "hire-juno-call", "popup=yes,width=1000,height=680");
+    if (!win) {
+      callPopupBlocked = true;
+      renderCall(call.state());
+      return;
+    }
+    callPopupBlocked = false;
+    callPipWindow?.close();
+    win.document.title = "Call";
+    win.document.body.style.margin = "0";
+    for (const node of document.querySelectorAll('link[rel="stylesheet"], style')) {
+      const copy = node.cloneNode(true);
+      if (copy.tagName === "LINK") copy.href = node.href;
+      win.document.head.appendChild(copy);
+    }
+    const theme = document.documentElement.getAttribute("data-theme");
+    if (theme) win.document.documentElement.setAttribute("data-theme", theme);
+    const root = win.document.createElement("div");
+    root.id = "call-overlay";
+    win.document.body.appendChild(root);
+    callPopWindow = win;
+    callPopRoot = root;
+    win.addEventListener("pagehide", () => {
+      if (callPopWindow !== win) return;
+      callPopWindow = null;
+      callPopRoot = null;
+      renderCall(call.state());
+    });
+    renderCall(call.state());
+  }
+  window.addEventListener("pagehide", () => callPopWindow?.close());
+  var callPopupBlocked = false;
   async function openCallWindow() {
     if (callPipWindow) return;
     if (!window.documentPictureInPicture) {
@@ -9910,6 +9949,9 @@
     if (!state.joined) {
       callPipWindow?.close();
       callPipWindow = null;
+      callPopWindow?.close();
+      callPopWindow = null;
+      callPopRoot = null;
       callOverlayEl.innerHTML = "";
       callVideos.clear();
       return;
@@ -9974,6 +10016,7 @@
       if (transcriber.state().running) await finishTranscript();
       callMinimized = false;
       callPipWindow?.close();
+      callPopWindow?.close();
       call.leave();
     };
     const ts = transcriber.state();
@@ -10001,8 +10044,9 @@
       resumeCallVideos(tiles);
       return;
     }
-    callOverlayEl.classList.toggle("call-overlay--mini", callMinimized);
-    if (callMinimized) {
+    const inPop = Boolean(callPopWindow && !callPopWindow.closed && callPopRoot);
+    callOverlayEl.classList.toggle("call-overlay--mini", callMinimized && !inPop);
+    if (callMinimized && !inPop) {
       const expand = () => {
         callMinimized = false;
         renderCall(call.state());
@@ -10037,11 +10081,14 @@
     const pipVideo = pictureInPictureVideo();
     const pipAvailable = Boolean(window.documentPictureInPicture) || Boolean(pipVideo && (document.pictureInPictureEnabled || pipVideo.webkitSupportsPresentationMode?.("picture-in-picture")));
     controls.append(
-      control("Minimize", true, () => {
-        callMinimized = true;
-        renderCall(call.state());
-      }),
-      ...pipAvailable ? [control("Small window", true, () => openCallWindow())] : [],
+      ...inPop ? [control("Back to page", true, () => callPopWindow?.close())] : [
+        control("Minimize", true, () => {
+          callMinimized = true;
+          renderCall(call.state());
+        }),
+        control("Pop out", true, () => openCallPopout())
+      ],
+      ...pipAvailable && !inPop ? [control("Small window", true, () => openCallWindow())] : [],
       control(state.micOn ? "Mute" : "Unmute", state.micOn, () => call.toggleMic()),
       control(state.camOn ? "Camera off" : "Camera on", state.camOn, () => call.toggleCam()),
       ...state.canFilterNoise ? [noiseControl(state)] : [],
@@ -10069,9 +10116,16 @@
       ts.running ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ""}). Say "Hey <name>" and a request to ask a colleague in #team.` : "",
       ts.running && lastHeard ? `Heard: ${lastHeard.speaker}: ${lastHeard.text.length > 90 ? `${lastHeard.text.slice(0, 90)}\u2026` : lastHeard.text}` : "",
       wakeListener.active() ? `${wakeListener.active().colleague.name} is listening to ${wakeListener.active().speaker}. Say "${wakeListener.active().colleague.name} Ende" to send, "${wakeListener.active().colleague.name} abbrechen" to drop it.` : "",
-      others.length ? `Transcription running (${others.join(", ")}).` : ""
+      others.length ? `Transcription running (${others.join(", ")}).` : "",
+      callPopupBlocked ? "The browser blocked the new window. Allow pop-ups for this page and try again." : ""
     ].filter(Boolean).join(" ");
-    callOverlayEl.replaceChildren(stage, status, controls);
+    if (inPop) {
+      callPopRoot.replaceChildren(stage, status, controls);
+      callOverlayEl.hidden = true;
+      callOverlayEl.replaceChildren();
+    } else {
+      callOverlayEl.replaceChildren(stage, status, controls);
+    }
     resumeCallVideos(tiles);
   }
   var artifactViewerEl = document.createElement("div");
