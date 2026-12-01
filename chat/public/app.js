@@ -6496,7 +6496,7 @@
     }
     return kept.join(" ");
   }
-  function createTranscriber({ language = "german", onChange } = {}) {
+  function createTranscriber({ language = "german", onChange, onLine } = {}) {
     let worker = null;
     let ready = null;
     let device = null;
@@ -6548,7 +6548,9 @@
         lastMs = msg.ms;
         const text2 = cleanPiece(msg.text);
         if (meta && text2) {
-          lines.push({ at: meta.at, speaker: meta.speaker, text: text2 });
+          const line = { at: meta.at, speaker: meta.speaker, text: text2 };
+          lines.push(line);
+          onLine?.(line);
         }
       }
       pump();
@@ -6617,6 +6619,12 @@
     }
     return {
       state,
+      // The last minutes of the call as plain text, one line per piece spoken.
+      recent(ms, maxChars = 4e3) {
+        const since = Date.now() - ms;
+        const text2 = [...lines].filter((l3) => l3.at >= since).sort((a3, b2) => a3.at - b2.at).map((l3) => `${l3.speaker}: ${l3.text}`).join("\n");
+        return text2.length > maxChars ? text2.slice(-maxChars) : text2;
+      },
       async start() {
         await loadWorker();
         startedAt = Date.now();
@@ -6658,6 +6666,68 @@
       last = line.speaker;
     }
     return { title, content: parts.join("\n").trim() + "\n" };
+  }
+
+  // chat/src/wake-word.js
+  var GREETINGS = /* @__PURE__ */ new Set(["hey", "hay", "hei", "hi", "hallo", "ok", "okay", "okey", "ey", "he"]);
+  var MIN_REQUEST_WORDS = 2;
+  function plain(text2) {
+    return text2.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/ß/g, "ss");
+  }
+  function distance(a3, b2) {
+    const row = Array.from({ length: b2.length + 1 }, (_2, i3) => i3);
+    for (let i3 = 1; i3 <= a3.length; i3 += 1) {
+      let diagonal = row[0];
+      row[0] = i3;
+      for (let j3 = 1; j3 <= b2.length; j3 += 1) {
+        const above = row[j3];
+        row[j3] = Math.min(row[j3] + 1, row[j3 - 1] + 1, diagonal + (a3[i3 - 1] === b2[j3 - 1] ? 0 : 1));
+        diagonal = above;
+      }
+    }
+    return row[b2.length];
+  }
+  function colleagueFor(word, colleagues) {
+    const names = colleagues.map((c3) => ({ colleague: c3, name: plain(String(c3.name || "").split(/\s+/)[0]) })).filter((n3) => n3.name);
+    const exact = names.filter((n3) => n3.name === word);
+    if (exact.length) return exact.length === 1 ? exact[0].colleague : null;
+    const near = names.filter((n3) => n3.name.length >= 5 && distance(n3.name, word) <= 1);
+    return near.length === 1 ? near[0].colleague : null;
+  }
+  function findWake(text2, colleagues) {
+    const words = [...String(text2).matchAll(/[\p{L}]+/gu)];
+    for (let i3 = 0; i3 + 1 < words.length; i3 += 1) {
+      if (!GREETINGS.has(plain(words[i3][0]))) continue;
+      const colleague = colleagueFor(plain(words[i3 + 1][0]), colleagues);
+      if (!colleague) continue;
+      const end = words[i3 + 1].index + words[i3 + 1][0].length;
+      return { colleague, request: String(text2).slice(end).replace(/^[\s,.:;!?–—-]+/, "").trim() };
+    }
+    return null;
+  }
+  var wordCount = (text2) => (text2.match(/[\p{L}\p{N}]+/gu) || []).length;
+  function createWakeListener({ colleagues, now = Date.now, followUpMs = 2e4 }) {
+    const waiting = /* @__PURE__ */ new Map();
+    return {
+      // One transcript line in; a command out ({ speaker, colleague, request })
+      // or null while nothing was asked (yet).
+      feed({ speaker, text: text2 }) {
+        const t4 = now();
+        for (const [who, w3] of waiting) if (t4 - w3.since > followUpMs) waiting.delete(who);
+        const wake = findWake(text2, colleagues());
+        if (wake) {
+          waiting.delete(speaker);
+          if (wordCount(wake.request) >= MIN_REQUEST_WORDS) return { speaker, colleague: wake.colleague, request: wake.request };
+          waiting.set(speaker, { colleague: wake.colleague, request: wake.request, since: t4 });
+          return null;
+        }
+        const pending = waiting.get(speaker);
+        if (!pending) return null;
+        waiting.delete(speaker);
+        const request = [pending.request, text2.trim()].filter(Boolean).join(" ");
+        return { speaker, colleague: pending.colleague, request };
+      }
+    };
   }
 
   // chat/src/app.js
@@ -9834,7 +9904,7 @@
     status.textContent = [
       state.peers.length ? "" : "Waiting for the others to join\u2026",
       big ? "Tap the big picture to go back to all." : state.peers.length ? "Tap a picture to make it big." : "",
-      ts.running ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ""}).` : "",
+      ts.running ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ""}). Say "Hey <name>" and a request to ask a colleague in #team.` : "",
       others.length ? `Transcription running (${others.join(", ")}).` : ""
     ].filter(Boolean).join(" ");
     callOverlayEl.replaceChildren(stage, status, controls);
@@ -10191,7 +10261,24 @@ ${source}`;
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !artifactViewerEl.hidden) closeArtifact();
   });
-  var transcriber = createTranscriber({ onChange: () => renderCall(call.state()) });
+  var wakeListener = createWakeListener({ colleagues: () => colleaguesList });
+  function askColleagueFromCall({ speaker, colleague, request }) {
+    if (socket.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify({
+      type: "channel_message",
+      channelId: "team-room",
+      text: `${speaker} (in the call): @${colleague.id} ${request}`,
+      attachments: [],
+      callContext: transcriber.recent(3 * 60 * 1e3)
+    }));
+  }
+  var transcriber = createTranscriber({
+    onChange: () => renderCall(call.state()),
+    onLine: (line) => {
+      const command = wakeListener.feed(line);
+      if (command) askColleagueFromCall(command);
+    }
+  });
   var transcriptChannelId = null;
   async function toggleTranscript() {
     if (transcriber.state().running) {
