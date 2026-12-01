@@ -59,3 +59,64 @@ test('a greeting that is not followed up in time is forgotten', () => {
   now += 30000;
   assert.equal(listener.feed({ speaker: 'Kim', text: 'Wie war dein Wochenende?' }), null);
 });
+
+test('a request that breaks off collects everything until "<name> Ende"', () => {
+  let now = 0;
+  const listener = createWakeListener({ colleagues: () => team, now: () => now });
+  const first = listener.feed({ speaker: 'Kim', text: 'Hey Kiran, lege ein Ticket an: Ich möchte dafür sorgen, dass' });
+  assert.equal(first.kind, 'listening');
+  assert.equal(listener.active().colleague.id, 'kiran');
+  now += 20000;
+  assert.equal(listener.feed({ speaker: 'Kim', text: 'wir bis Freitag die Anmeldung testen.' }), null);
+  now += 60000;
+  assert.equal(listener.feed({ speaker: 'Jo', text: 'Und der Link muss auch noch gehen.' }), null);
+  now += 40000;
+  const done = listener.feed({ speaker: 'Kim', text: 'Kiran Ende.' });
+  assert.equal(done.kind, 'ask');
+  assert.equal(done.speaker, 'Kim');
+  assert.equal(done.colleague.id, 'kiran');
+  assert.equal(done.request, [
+    'lege ein Ticket an: Ich möchte dafür sorgen, dass',
+    'wir bis Freitag die Anmeldung testen.',
+    'Jo: Und der Link muss auch noch gehen.',
+  ].join('\n'));
+  assert.equal(listener.active(), null);
+});
+
+test('the closing words may stand after the last words of the same line, or the other way round', () => {
+  const listener = createWakeListener({ colleagues: () => team });
+  listener.feed({ speaker: 'Kim', text: 'Hey Kiran, schreib auf, dass wir' });
+  const done = listener.feed({ speaker: 'Kim', text: 'das Netz prüfen müssen. Ende Kiran.' });
+  assert.equal(done.request, 'schreib auf, dass wir\ndas Netz prüfen müssen');
+});
+
+test('"<name> abbrechen" drops what was collected', () => {
+  const listener = createWakeListener({ colleagues: () => team });
+  listener.feed({ speaker: 'Kim', text: 'Hey Kiran, schreib auf, dass wir' });
+  assert.equal(listener.feed({ speaker: 'Kim', text: 'Kiran, abbrechen.' }).kind, 'cancelled');
+  assert.equal(listener.active(), null);
+  assert.equal(listener.feed({ speaker: 'Kim', text: 'Kiran Ende.' }), null);
+});
+
+test('a collecting phase that is never closed ends after five minutes', () => {
+  let now = 0;
+  const listener = createWakeListener({ colleagues: () => team, now: () => now });
+  listener.feed({ speaker: 'Kim', text: 'Hey Kiran, schreib auf, dass wir' });
+  now += 6 * 60 * 1000;
+  assert.equal(listener.active(), null);
+  assert.equal(listener.feed({ speaker: 'Kim', text: 'Kiran Ende.' }), null);
+});
+
+test('another colleague\'s name does not close the phase, a spoken "Ende" without the name neither', () => {
+  const listener = createWakeListener({ colleagues: () => team });
+  listener.feed({ speaker: 'Kim', text: 'Hey Kiran, schreib auf, dass wir' });
+  assert.equal(listener.feed({ speaker: 'Kim', text: 'Ben Ende.' }), null);
+  assert.equal(listener.feed({ speaker: 'Kim', text: 'Am Ende des Tages' }), null);
+  assert.equal(listener.active().colleague.id, 'kiran');
+});
+
+test('a greeting alone followed by an unfinished sentence opens the collecting phase', () => {
+  const listener = createWakeListener({ colleagues: () => team });
+  assert.equal(listener.feed({ speaker: 'Kim', text: 'Hey Kiran.' }), null);
+  assert.equal(listener.feed({ speaker: 'Kim', text: 'Schreib bitte auf, dass wir' }).kind, 'listening');
+});

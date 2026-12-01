@@ -6706,26 +6706,70 @@
     return null;
   }
   var wordCount = (text2) => (text2.match(/[\p{L}\p{N}]+/gu) || []).length;
-  function createWakeListener({ colleagues, now = Date.now, followUpMs = 2e4 }) {
+  var isComplete = (text2) => wordCount(text2) >= MIN_REQUEST_WORDS && /[.!?…]["')»“”]*\s*$/u.test(text2.trim());
+  var END_WORDS = /* @__PURE__ */ new Set(["ende", "end"]);
+  var CANCEL_WORDS = /* @__PURE__ */ new Set(["abbrechen", "abbruch", "stopp", "stop"]);
+  function findClosing(text2, colleague) {
+    const words = [...String(text2).matchAll(/[\p{L}]+/gu)];
+    for (let i3 = 0; i3 < words.length; i3 += 1) {
+      const word = plain(words[i3][0]);
+      const kind = END_WORDS.has(word) ? "end" : CANCEL_WORDS.has(word) ? "cancel" : null;
+      if (!kind) continue;
+      const named = (w3) => w3 && colleagueFor(plain(w3[0]), [colleague]) !== null;
+      const nameAt = named(words[i3 - 1]) ? i3 - 1 : named(words[i3 + 1]) ? i3 : -1;
+      if (nameAt < 0) continue;
+      const first = named(words[i3 - 1]) ? words[i3 - 1] : words[i3];
+      return { kind, before: String(text2).slice(0, first.index).replace(/[\s,.:;!?–—-]+$/, "").trim() };
+    }
+    return null;
+  }
+  function createWakeListener({ colleagues, now = Date.now, followUpMs = 2e4, collectMs = 5 * 60 * 1e3 }) {
     const waiting = /* @__PURE__ */ new Map();
+    let session = null;
+    const ask = (speaker, colleague, parts) => ({ kind: "ask", speaker, colleague, request: parts.join("\n") });
+    function begin(speaker, colleague, text2, t4) {
+      if (isComplete(text2)) return ask(speaker, colleague, [text2]);
+      session = { speaker, colleague, parts: text2 ? [text2] : [], since: t4 };
+      return { kind: "listening", speaker, colleague };
+    }
     return {
-      // One transcript line in; a command out ({ speaker, colleague, request })
-      // or null while nothing was asked (yet).
+      // Who is being dictated to right now, or null.
+      active() {
+        if (session && now() - session.since > collectMs) session = null;
+        return session ? { speaker: session.speaker, colleague: session.colleague } : null;
+      },
+      // One transcript line in; out: { kind: 'ask', speaker, colleague, request },
+      // { kind: 'listening', ... } when a collecting phase opens, { kind: 'cancelled' },
+      // or null while nothing happens.
       feed({ speaker, text: text2 }) {
         const t4 = now();
         for (const [who, w3] of waiting) if (t4 - w3.since > followUpMs) waiting.delete(who);
+        if (!this.active()) session = null;
+        if (session) {
+          const closing = findClosing(text2, session.colleague);
+          const said = closing ? closing.before : text2.trim();
+          if (said) session.parts.push(speaker === session.speaker ? said : `${speaker}: ${said}`);
+          if (!closing) return null;
+          const done = session;
+          session = null;
+          if (closing.kind === "cancel" || !done.parts.length) return { kind: "cancelled", speaker: done.speaker, colleague: done.colleague };
+          return ask(done.speaker, done.colleague, done.parts);
+        }
         const wake = findWake(text2, colleagues());
         if (wake) {
           waiting.delete(speaker);
-          if (wordCount(wake.request) >= MIN_REQUEST_WORDS) return { speaker, colleague: wake.colleague, request: wake.request };
-          waiting.set(speaker, { colleague: wake.colleague, request: wake.request, since: t4 });
-          return null;
+          const closing = findClosing(wake.request, wake.colleague);
+          if (closing) return closing.kind === "end" && closing.before ? ask(speaker, wake.colleague, [closing.before]) : null;
+          if (wordCount(wake.request) < MIN_REQUEST_WORDS) {
+            waiting.set(speaker, { colleague: wake.colleague, request: wake.request, since: t4 });
+            return null;
+          }
+          return begin(speaker, wake.colleague, wake.request, t4);
         }
         const pending = waiting.get(speaker);
         if (!pending) return null;
         waiting.delete(speaker);
-        const request = [pending.request, text2.trim()].filter(Boolean).join(" ");
-        return { speaker, colleague: pending.colleague, request };
+        return begin(speaker, pending.colleague, [pending.request, text2.trim()].filter(Boolean).join(" "), t4);
       }
     };
   }
@@ -9905,6 +9949,7 @@
       state.peers.length ? "" : "Waiting for the others to join\u2026",
       big ? "Tap the big picture to go back to all." : state.peers.length ? "Tap a picture to make it big." : "",
       ts.running ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ""}). Say "Hey <name>" and a request to ask a colleague in #team.` : "",
+      wakeListener.active() ? `${wakeListener.active().colleague.name} is listening to ${wakeListener.active().speaker}. Say "${wakeListener.active().colleague.name} Ende" to send, "${wakeListener.active().colleague.name} abbrechen" to drop it.` : "",
       others.length ? `Transcription running (${others.join(", ")}).` : ""
     ].filter(Boolean).join(" ");
     callOverlayEl.replaceChildren(stage, status, controls);
@@ -10275,8 +10320,12 @@ ${source}`;
   var transcriber = createTranscriber({
     onChange: () => renderCall(call.state()),
     onLine: (line) => {
-      const command = wakeListener.feed(line);
-      if (command) askColleagueFromCall(command);
+      const event = wakeListener.feed(line);
+      if (event?.kind === "ask") askColleagueFromCall(event);
+      if (event) {
+        renderCall(call.state());
+        if (event.kind === "listening") setTimeout(() => renderCall(call.state()), 5 * 60 * 1e3 + 1e3);
+      }
     }
   });
   var transcriptChannelId = null;
