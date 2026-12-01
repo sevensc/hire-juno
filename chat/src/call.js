@@ -18,7 +18,10 @@
 // second channel (no new negotiation needed), so the others see the
 // camera and the screen at the same time.
 
-export function createCallController({ sendSignal, fetchIce, onChange }) {
+// The background blur is optional: `loadBlur(track)` gives back
+// { track, stop } with a blurred version of the camera track (see
+// background-blur.js). Without it the call has no blur.
+export function createCallController({ sendSignal, fetchIce, onChange, loadBlur }) {
   const tab = Math.random().toString(36).slice(2, 10);
   let me = null; // room member id of this person
   let local = null; // MediaStream
@@ -28,6 +31,11 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
   let joined = false;
   let micOn = true;
   let camOn = true;
+  let rawCam = null; // the camera's own track, while a blurred one is sent instead
+  let blur = null; // { track, stop } of the running blur
+  let blurOn = false;
+  let blurBusy = false;
+  let blurFailed = false;
   let screen = null; // MediaStream of a shared screen, while sharing
   const sharingPeers = new Set(); // keys of peers sharing their screen
   const transcribing = new Map(); // key -> member of tabs writing a transcript
@@ -45,6 +53,10 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
       transcribedBy: [...new Set(transcribing.values())],
       micOn,
       camOn,
+      canBlur: Boolean(loadBlur),
+      blurOn,
+      blurBusy,
+      blurFailed,
       local,
       screen,
       canShareScreen: Boolean(navigator.mediaDevices?.getDisplayMedia),
@@ -211,6 +223,19 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
     }));
   }
 
+  // Puts another video track on the camera's place: in the own picture and
+  // on every connection, without a new negotiation.
+  async function swapCamera(track) {
+    track.enabled = camOn;
+    for (const old of local.getVideoTracks()) local.removeTrack(old);
+    local.addTrack(track);
+    await Promise.all([...peers.values()].map((peer) => {
+      // An older peer without the second channel shows the screen on the camera's place.
+      if (!peer.screenTx && screen) return null;
+      return peer.camSender?.replaceTrack(track).catch(() => {});
+    }));
+  }
+
   return {
     tab,
     state,
@@ -228,9 +253,13 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
       me = ice.you?.id || 'me';
       iceServers = ice.iceServers || [];
       local = await navigator.mediaDevices.getUserMedia({ audio: true, video: { facingMode: 'user' } });
+      rawCam = local.getVideoTracks()[0] || null;
       joined = true;
       micOn = true;
       camOn = true;
+      blurOn = false;
+      blurBusy = false;
+      blurFailed = false;
       send('*', { kind: 'join' });
       changed();
     },
@@ -270,6 +299,12 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
       send('*', { kind: 'leave' });
       for (const k of [...peers.keys()]) dropPeer(k);
       for (const track of local?.getTracks() || []) track.stop();
+      rawCam?.stop();
+      blur?.stop();
+      rawCam = null;
+      blur = null;
+      blurOn = false;
+      blurBusy = false;
       local = null;
       joined = false;
       changed();
@@ -282,7 +317,36 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
     toggleCam() {
       camOn = !camOn;
       for (const track of local?.getVideoTracks() || []) track.enabled = camOn;
+      if (rawCam) rawCam.enabled = camOn;
       changed();
+    },
+    // Sends a blurred picture of the camera instead of the plain one (or back).
+    async setBlur(on) {
+      if (!loadBlur || !joined || !rawCam || on === blurOn || blurBusy) return;
+      blurBusy = true;
+      blurFailed = false;
+      changed();
+      try {
+        if (on) {
+          const handle = await loadBlur(rawCam);
+          if (!joined) {
+            handle.stop();
+            return;
+          }
+          blur = handle;
+          await swapCamera(handle.track);
+        } else {
+          await swapCamera(rawCam);
+          blur?.stop();
+          blur = null;
+        }
+        blurOn = on;
+      } catch {
+        blurFailed = true;
+      } finally {
+        blurBusy = false;
+        changed();
+      }
     },
   };
 }

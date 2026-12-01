@@ -188,6 +188,8 @@ const CONTENT_TYPES = {
   // The speech model runtime for call transcripts (vendor/transformers, vendor/ort).
   '.mjs': 'text/javascript',
   '.wasm': 'application/wasm',
+  // The background blur's person model (vendor/mediapipe).
+  '.tflite': 'application/octet-stream',
   // Only for the two fixed files in VENDOR_FILES below.
   '.svg': 'image/svg+xml',
 };
@@ -236,7 +238,7 @@ function serveStatic(route, res, token, teamName, req) {
   // module ships — a chat message is never a path, but staying
   // deliberate here costs nothing.
   const ext = '.' + file.split('.').pop();
-  const runtimeFile = /^vendor\/(transformers|ort)\/[A-Za-z0-9._-]+$/.test(file);
+  const runtimeFile = /^vendor\/(transformers|ort|mediapipe)\/[A-Za-z0-9._-]+$/.test(file);
   if (!CONTENT_TYPES[ext] || file.includes('..') || (file.includes('/') && !VENDOR_FILES.has(file) && !runtimeFile)) {
     res.writeHead(404).end('Not found.');
     return;

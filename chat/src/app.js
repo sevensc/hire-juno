@@ -1481,6 +1481,7 @@ async function startOrJoinRoomCall(channelId) {
     window.alert(`Could not start the camera or microphone: ${err.message}`);
     return;
   }
+  if (callBlurPreference.get()) call.setBlur(true);
   if (starting) {
     socket.send(JSON.stringify({ type: 'channel_message', channelId, text: 'Started a video call. Tap the camera in #team to join.', attachments: [] }));
   }
@@ -4208,6 +4209,17 @@ function renderCall(state) {
     b.addEventListener('click', onClick);
     return b;
   };
+  const blurControl = (callState) => {
+    const label = callState.blurBusy ? 'Loading blur…'
+      : callState.blurFailed ? 'Blur failed, retry'
+      : callState.blurOn ? 'Unblur' : 'Blur background';
+    const b = control(label, true, () => {
+      callBlurPreference.set(!callState.blurOn);
+      call.setBlur(!callState.blurOn);
+    });
+    b.disabled = callState.blurBusy;
+    return b;
+  };
   const leave = async () => {
     if (transcriber.state().running) await finishTranscript();
     callMinimized = false;
@@ -4284,6 +4296,7 @@ function renderCall(state) {
     ...(pipAvailable ? [control('Small window', true, () => openCallWindow())] : []),
     control(state.micOn ? 'Mute' : 'Unmute', state.micOn, () => call.toggleMic()),
     control(state.camOn ? 'Camera off' : 'Camera on', state.camOn, () => call.toggleCam()),
+    ...(state.canBlur ? [blurControl(state)] : []),
     ...(state.canShareScreen
       ? [control(state.screen ? 'Stop sharing' : 'Share screen', !state.screen, () => {
           (state.screen ? call.stopScreen() : call.shareScreen()).catch(() => {});
@@ -4733,12 +4746,36 @@ async function finishTranscript() {
   socket.send(JSON.stringify({ type: 'room_artifact', kind: 'transcript', title, content }));
 }
 
+// The blur is its own file, loaded the first time somebody turns it on.
+const canBlurBackground = typeof WebAssembly === 'object'
+  && typeof Worker === 'function'
+  && typeof HTMLCanvasElement.prototype.captureStream === 'function';
+let backgroundBlurModule = null;
+async function loadBackgroundBlur(track) {
+  backgroundBlurModule ||= import(new URL('./background-blur.js', document.baseURI).href);
+  try {
+    return (await backgroundBlurModule).startBlur(track, document.baseURI);
+  } catch (err) {
+    backgroundBlurModule = null;
+    throw err;
+  }
+}
+const callBlurPreference = {
+  get() {
+    try { return localStorage.getItem('callBlur') === '1'; } catch { return false; }
+  },
+  set(on) {
+    try { localStorage.setItem('callBlur', on ? '1' : '0'); } catch { /* not remembered */ }
+  },
+};
+
 const call = createCallController({
   sendSignal: (to, data) => {
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'call_signal', to, data }));
   },
   fetchIce: () => fetch('api/ice').then((r) => r.json()),
   onChange: renderCall,
+  loadBlur: canBlurBackground ? loadBackgroundBlur : undefined,
 });
 window.addEventListener('pagehide', () => call.leave());
 

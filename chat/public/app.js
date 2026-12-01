@@ -5995,7 +5995,7 @@
   }
 
   // chat/src/call.js
-  function createCallController({ sendSignal, fetchIce, onChange }) {
+  function createCallController({ sendSignal, fetchIce, onChange, loadBlur }) {
     const tab = Math.random().toString(36).slice(2, 10);
     let me = null;
     let local = null;
@@ -6005,6 +6005,11 @@
     let joined = false;
     let micOn = true;
     let camOn = true;
+    let rawCam = null;
+    let blur = null;
+    let blurOn = false;
+    let blurBusy = false;
+    let blurFailed = false;
     let screen = null;
     const sharingPeers = /* @__PURE__ */ new Set();
     const transcribing = /* @__PURE__ */ new Map();
@@ -6020,6 +6025,10 @@
         transcribedBy: [...new Set(transcribing.values())],
         micOn,
         camOn,
+        canBlur: Boolean(loadBlur),
+        blurOn,
+        blurBusy,
+        blurFailed,
         local,
         screen,
         canShareScreen: Boolean(navigator.mediaDevices?.getDisplayMedia),
@@ -6176,6 +6185,16 @@
         }) : null;
       }));
     }
+    async function swapCamera(track) {
+      track.enabled = camOn;
+      for (const old of local.getVideoTracks()) local.removeTrack(old);
+      local.addTrack(track);
+      await Promise.all([...peers.values()].map((peer) => {
+        if (!peer.screenTx && screen) return null;
+        return peer.camSender?.replaceTrack(track).catch(() => {
+        });
+      }));
+    }
     return {
       tab,
       state,
@@ -6194,9 +6213,13 @@
         me = ice.you?.id || "me";
         iceServers = ice.iceServers || [];
         local = await navigator.mediaDevices.getUserMedia({ audio: true, video: { facingMode: "user" } });
+        rawCam = local.getVideoTracks()[0] || null;
         joined = true;
         micOn = true;
         camOn = true;
+        blurOn = false;
+        blurBusy = false;
+        blurFailed = false;
         send("*", { kind: "join" });
         changed();
       },
@@ -6236,6 +6259,12 @@
         send("*", { kind: "leave" });
         for (const k3 of [...peers.keys()]) dropPeer(k3);
         for (const track of local?.getTracks() || []) track.stop();
+        rawCam?.stop();
+        blur?.stop();
+        rawCam = null;
+        blur = null;
+        blurOn = false;
+        blurBusy = false;
         local = null;
         joined = false;
         changed();
@@ -6248,7 +6277,36 @@
       toggleCam() {
         camOn = !camOn;
         for (const track of local?.getVideoTracks() || []) track.enabled = camOn;
+        if (rawCam) rawCam.enabled = camOn;
         changed();
+      },
+      // Sends a blurred picture of the camera instead of the plain one (or back).
+      async setBlur(on) {
+        if (!loadBlur || !joined || !rawCam || on === blurOn || blurBusy) return;
+        blurBusy = true;
+        blurFailed = false;
+        changed();
+        try {
+          if (on) {
+            const handle2 = await loadBlur(rawCam);
+            if (!joined) {
+              handle2.stop();
+              return;
+            }
+            blur = handle2;
+            await swapCamera(handle2.track);
+          } else {
+            await swapCamera(rawCam);
+            blur?.stop();
+            blur = null;
+          }
+          blurOn = on;
+        } catch {
+          blurFailed = true;
+        } finally {
+          blurBusy = false;
+          changed();
+        }
       }
     };
   }
@@ -7645,6 +7703,7 @@
       window.alert(`Could not start the camera or microphone: ${err.message}`);
       return;
     }
+    if (callBlurPreference.get()) call.setBlur(true);
     if (starting) {
       socket.send(JSON.stringify({ type: "channel_message", channelId, text: "Started a video call. Tap the camera in #team to join.", attachments: [] }));
     }
@@ -9604,6 +9663,15 @@
       b2.addEventListener("click", onClick);
       return b2;
     };
+    const blurControl = (callState) => {
+      const label = callState.blurBusy ? "Loading blur\u2026" : callState.blurFailed ? "Blur failed, retry" : callState.blurOn ? "Unblur" : "Blur background";
+      const b2 = control(label, true, () => {
+        callBlurPreference.set(!callState.blurOn);
+        call.setBlur(!callState.blurOn);
+      });
+      b2.disabled = callState.blurBusy;
+      return b2;
+    };
     const leave = async () => {
       if (transcriber.state().running) await finishTranscript();
       callMinimized = false;
@@ -9678,6 +9746,7 @@
       ...pipAvailable ? [control("Small window", true, () => openCallWindow())] : [],
       control(state.micOn ? "Mute" : "Unmute", state.micOn, () => call.toggleMic()),
       control(state.camOn ? "Camera off" : "Camera on", state.camOn, () => call.toggleCam()),
+      ...state.canBlur ? [blurControl(state)] : [],
       ...state.canShareScreen ? [control(state.screen ? "Stop sharing" : "Share screen", !state.screen, () => {
         (state.screen ? call.stopScreen() : call.shareScreen()).catch(() => {
         });
@@ -10081,12 +10150,39 @@ ${source}`;
     const { title, content } = transcriptArtifact(result);
     socket.send(JSON.stringify({ type: "room_artifact", kind: "transcript", title, content }));
   }
+  var canBlurBackground = typeof WebAssembly === "object" && typeof Worker === "function" && typeof HTMLCanvasElement.prototype.captureStream === "function";
+  var backgroundBlurModule = null;
+  async function loadBackgroundBlur(track) {
+    backgroundBlurModule ||= import(new URL("./background-blur.js", document.baseURI).href);
+    try {
+      return (await backgroundBlurModule).startBlur(track, document.baseURI);
+    } catch (err) {
+      backgroundBlurModule = null;
+      throw err;
+    }
+  }
+  var callBlurPreference = {
+    get() {
+      try {
+        return localStorage.getItem("callBlur") === "1";
+      } catch {
+        return false;
+      }
+    },
+    set(on) {
+      try {
+        localStorage.setItem("callBlur", on ? "1" : "0");
+      } catch {
+      }
+    }
+  };
   var call = createCallController({
     sendSignal: (to, data) => {
       if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "call_signal", to, data }));
     },
     fetchIce: () => fetch("api/ice").then((r3) => r3.json()),
-    onChange: renderCall
+    onChange: renderCall,
+    loadBlur: canBlurBackground ? loadBackgroundBlur : void 0
   });
   window.addEventListener("pagehide", () => call.leave());
   document.addEventListener("visibilitychange", () => {
