@@ -5994,6 +5994,28 @@
     return choice;
   }
 
+  // chat/src/hide-activity.js
+  var HIDE_ACTIVITY_KEY = "hire-juno-chat:hide-activity";
+  function readHideActivity(storage = globalThis.localStorage) {
+    try {
+      return storage.getItem(HIDE_ACTIVITY_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }
+  function writeHideActivity(hidden, storage = globalThis.localStorage) {
+    try {
+      if (hidden) storage.setItem(HIDE_ACTIVITY_KEY, "1");
+      else storage.removeItem(HIDE_ACTIVITY_KEY);
+    } catch {
+    }
+    return Boolean(hidden);
+  }
+  function applyHideActivity(hidden, root = globalThis.document?.documentElement) {
+    root?.classList.toggle("hide-activity", Boolean(hidden));
+    return Boolean(hidden);
+  }
+
   // chat/src/call.js
   function createCallController({ sendSignal, fetchIce, onChange, loadBlur, loadNoise }) {
     const tab = Math.random().toString(36).slice(2, 10);
@@ -6918,6 +6940,14 @@
       redrawDiagrams();
     });
   }
+  {
+    const input2 = document.getElementById("hide-activity-input");
+    input2.checked = applyHideActivity(readHideActivity());
+    input2.addEventListener("change", () => {
+      applyHideActivity(writeHideActivity(input2.checked));
+      if (isNearBottom()) scrollMessagesToBottom();
+    });
+  }
   var usageLimitsEl = document.getElementById("usage-limits");
   var sidebarSearchInputEl = document.getElementById("sidebar-search-input");
   var convSettingsBackdropEl = document.getElementById("conv-settings-backdrop");
@@ -7031,6 +7061,11 @@
   var limitWarnings = /* @__PURE__ */ new Map();
   var channelMessages = /* @__PURE__ */ new Map();
   var channelTyping = /* @__PURE__ */ new Map();
+  var peopleTyping = /* @__PURE__ */ new Map();
+  var PERSON_TYPING_MS = 5e3;
+  var remoteAgentTyping = /* @__PURE__ */ new Map();
+  var AGENT_TYPING_MS = 45e3;
+  var lastTypingSentAt = 0;
   var channelStreaming = /* @__PURE__ */ new Map();
   var channelThinkingStreaming = /* @__PURE__ */ new Map();
   var channelPendingTrail = /* @__PURE__ */ new Map();
@@ -9297,6 +9332,14 @@
       return;
     }
     if (update.type === "call_signal") {
+      if (update.data?.kind === "typing") {
+        noteTypingPerson(update.from);
+        return;
+      }
+      if (update.data?.kind === "agent_typing" && update.data.agent?.id) {
+        noteTypingAgent(update.data.agent, Boolean(update.data.active));
+        return;
+      }
       call.onSignal(update.from, update.data);
       return;
     }
@@ -9450,6 +9493,7 @@
         renderSidebar();
       }
       if (update.channelId === activeChannelId) renderChannelMessages({ forceScrollToBottom: update.senderId === "you" });
+      if ((update.senderId?.startsWith("human:") && peopleTyping.delete(update.senderId.slice(6))) | remoteAgentTyping.delete(update.senderId)) typingChanged();
       if (call.state().joined && update.channelId === callChatId()) {
         if (!callChatOpen && update.senderId !== "you" && update.senderId !== "system") callChatUnread += 1;
         renderCall(call.state());
@@ -9482,6 +9526,7 @@
           else channelTyping.delete(colleagueId2);
           if (!update.active) settleChannelIfIdle(channelId);
           renderSidebar();
+          refreshCallChat();
           break;
         case "delta":
           channelStreaming.set(colleagueId2, {
@@ -9947,6 +9992,53 @@
     });
   } catch {
   }
+  function announceTyping() {
+    const now = Date.now();
+    if (now - lastTypingSentAt < 3e3 || socket.readyState !== WebSocket.OPEN) return;
+    lastTypingSentAt = now;
+    socket.send(JSON.stringify({ type: "call_signal", to: "*", data: { kind: "typing", tab: "typing" } }));
+  }
+  function noteTypingPerson(memberId) {
+    const you = [...channelsById.values()].find((c3) => c3.room)?.room?.you?.id;
+    if (!memberId || memberId === you) return;
+    peopleTyping.set(memberId, Date.now() + PERSON_TYPING_MS);
+    typingChanged();
+    setTimeout(() => {
+      if ((peopleTyping.get(memberId) || 0) <= Date.now()) {
+        peopleTyping.delete(memberId);
+        typingChanged();
+      }
+    }, PERSON_TYPING_MS + 100);
+  }
+  function noteTypingAgent(agent, active) {
+    if (active) {
+      remoteAgentTyping.set(agent.id, { name: String(agent.name || agent.id), until: Date.now() + AGENT_TYPING_MS });
+      setTimeout(() => {
+        if ((remoteAgentTyping.get(agent.id)?.until || 0) <= Date.now()) {
+          remoteAgentTyping.delete(agent.id);
+          typingChanged();
+        }
+      }, AGENT_TYPING_MS + 100);
+    } else {
+      remoteAgentTyping.delete(agent.id);
+    }
+    typingChanged();
+  }
+  function typingChanged() {
+    refreshCallChat();
+    if (channelsById.get(activeChannelId)?.room) renderChannelMessages();
+  }
+  function othersTypingNames() {
+    const now = Date.now();
+    const people = [...peopleTyping].filter(([, until]) => until > now).map(([id]) => roomMemberName(id));
+    const agents = [...remoteAgentTyping].filter(([id, a3]) => a3.until > now && !channelTyping.has(id)).map(([, a3]) => a3.name);
+    return [...people, ...agents];
+  }
+  function roomTypingNames(channelId) {
+    const colleagues = [...channelTyping].filter(([, ch]) => ch === channelId).map(([id]) => colleaguesById.get(id)?.name || id);
+    return [...othersTypingNames(), ...colleagues];
+  }
+  var typingLine = (names) => names.length ? `${names.join(", ")} ${names.length > 1 ? "are" : "is"} typing\u2026` : "";
   var callChatOpen = false;
   var callChatUnread = 0;
   var callChatEl = null;
@@ -9987,6 +10079,7 @@
       const ta = document.createElement("textarea");
       ta.rows = 2;
       ta.placeholder = "Message #team\u2026 (@name brings a colleague in)";
+      ta.addEventListener("input", announceTyping);
       ta.addEventListener("keydown", (event) => {
         if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
           event.preventDefault();
@@ -10030,10 +10123,15 @@
           roomYouId=${youId}
         />`;
       })}
+      ${typingLine(roomTypingNames(id)) ? m2`<div class="typing-indicator" role="status">${typingLine(roomTypingNames(id))}</div>` : null}
     <//>`,
       callChatEl.list
     );
+    if (callChatEl.stick) callChatEl.list.scrollTop = callChatEl.list.scrollHeight;
     return callChatEl;
+  }
+  function refreshCallChat() {
+    if (callChatOpen && callChatEl?.isConnected && callChatId()) callChatPanel();
   }
   function renderCall(state) {
     if (activeChannelId && channelsById.get(activeChannelId)?.room) renderPaneHeader();
@@ -11430,6 +11528,7 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
           <//>
         `
       )}
+      ${isRoom && othersTypingNames().length ? m2`<div class="typing-indicator" role="status">${typingLine(othersTypingNames())}</div>` : null}
       ${permissionEntries.map(
         (permission) => m2`<${PermissionCard}
           key=${channelKey(permission.colleagueId, permission.channelId)}
@@ -12458,6 +12557,7 @@ ${words}`;
     input.style.height = Math.min(input.scrollHeight, COMPOSER_MAX_HEIGHT) + "px";
   }
   input.addEventListener("input", () => {
+    if (channelsById.get(activeChannelId)?.room) announceTyping();
     autoResizeComposer();
     if (currentSlashToken()) {
       refreshSlashList();

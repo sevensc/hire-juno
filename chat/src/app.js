@@ -22,6 +22,7 @@ import { pickConversationToRestore, recallOpenConversation, rememberOpenConversa
 import { buildIssueUrl } from './issue-link.js';
 import { limitNoticeText } from './limit-notice.js';
 import { applyTheme, readThemePreference, writeThemePreference } from './theme.js';
+import { applyHideActivity, readHideActivity, writeHideActivity } from './hide-activity.js';
 import { createCallController } from './call.js';
 import { plainTextField } from './plain-field.js';
 import { createTranscriber, transcriptArtifact, saveTranscriptBackup, loadTranscriptBackup, clearTranscriptBackup } from './transcribe.js';
@@ -62,6 +63,18 @@ const settingsNotifyRowEl = document.getElementById('settings-notify-row');
   themeChoiceEl.addEventListener('change', (event) => {
     applyTheme(writeThemePreference(event.target.value));
     redrawDiagrams();
+  });
+}
+// Hide what colleagues are doing (settings dialog): the <head> already set the
+// class before the first paint; this syncs the checkbox and applies a change
+// on the spot. See hide-activity.js.
+{
+  const input = document.getElementById('hide-activity-input');
+  input.checked = applyHideActivity(readHideActivity());
+  input.addEventListener('change', () => {
+    applyHideActivity(writeHideActivity(input.checked));
+    // The list stays where it is; the rows only get shorter or longer.
+    if (isNearBottom()) scrollMessagesToBottom();
   });
 }
 const usageLimitsEl = document.getElementById('usage-limits');
@@ -283,6 +296,15 @@ const channelMessages = new Map(); // channelId -> [{senderId, text, kind?}] —
 // wrapped up), so these are keyed by colleagueId and carry their own
 // channelId to filter against whichever channel is on screen.
 const channelTyping = new Map(); // colleagueId -> channelId
+// People writing in the team room right now: member id -> when it runs out.
+// Told by the other person's chat through the room's signal path (nothing is
+// stored), renewed every few seconds while they type.
+const peopleTyping = new Map();
+const PERSON_TYPING_MS = 5000;
+// Colleagues writing on somebody else's chat: id -> { name, until }.
+const remoteAgentTyping = new Map();
+const AGENT_TYPING_MS = 45000;
+let lastTypingSentAt = 0;
 const channelStreaming = new Map(); // colleagueId -> {channelId, text}
 const channelThinkingStreaming = new Map(); // colleagueId -> {channelId, text}
 // colleagueId -> [{kind: 'tool_use'|'thinking', ...}] — a channel turn's
@@ -3350,6 +3372,14 @@ const handleSocketMessage = (event) => {
   }
 
   if (update.type === 'call_signal') {
+    if (update.data?.kind === 'typing') {
+      noteTypingPerson(update.from);
+      return;
+    }
+    if (update.data?.kind === 'agent_typing' && update.data.agent?.id) {
+      noteTypingAgent(update.data.agent, Boolean(update.data.active));
+      return;
+    }
     call.onSignal(update.from, update.data);
     return;
   }
@@ -3565,6 +3595,8 @@ const handleSocketMessage = (event) => {
     }
     // Your own message (it comes back from the server): the list goes down to it.
     if (update.channelId === activeChannelId) renderChannelMessages({ forceScrollToBottom: update.senderId === 'you' });
+    // Her answer ends the "typing…" the others saw for her.
+    if ((update.senderId?.startsWith('human:') && peopleTyping.delete(update.senderId.slice(6))) | remoteAgentTyping.delete(update.senderId)) typingChanged();
     // The chat next to a running call shows it too; closed, it counts it.
     if (call.state().joined && update.channelId === callChatId()) {
       if (!callChatOpen && update.senderId !== 'you' && update.senderId !== 'system') callChatUnread += 1;
@@ -3615,6 +3647,7 @@ const handleSocketMessage = (event) => {
         else channelTyping.delete(colleagueId);
         if (!update.active) settleChannelIfIdle(channelId);
         renderSidebar(); // channel row's typing indicator — needed even when this channel isn't the open one
+        refreshCallChat();
         break;
       case 'delta':
         channelStreaming.set(colleagueId, {
@@ -4212,6 +4245,66 @@ try {
   // the browser does not know this action
 }
 
+// Tells the others in the team room that this person is writing (at most
+// every three seconds); they show it for a few seconds.
+function announceTyping() {
+  const now = Date.now();
+  if (now - lastTypingSentAt < 3000 || socket.readyState !== WebSocket.OPEN) return;
+  lastTypingSentAt = now;
+  socket.send(JSON.stringify({ type: 'call_signal', to: '*', data: { kind: 'typing', tab: 'typing' } }));
+}
+
+function noteTypingPerson(memberId) {
+  const you = [...channelsById.values()].find((c) => c.room)?.room?.you?.id;
+  if (!memberId || memberId === you) return;
+  peopleTyping.set(memberId, Date.now() + PERSON_TYPING_MS);
+  typingChanged();
+  setTimeout(() => {
+    if ((peopleTyping.get(memberId) || 0) <= Date.now()) {
+      peopleTyping.delete(memberId);
+      typingChanged();
+    }
+  }, PERSON_TYPING_MS + 100);
+}
+
+function noteTypingAgent(agent, active) {
+  if (active) {
+    remoteAgentTyping.set(agent.id, { name: String(agent.name || agent.id), until: Date.now() + AGENT_TYPING_MS });
+    setTimeout(() => {
+      if ((remoteAgentTyping.get(agent.id)?.until || 0) <= Date.now()) {
+        remoteAgentTyping.delete(agent.id);
+        typingChanged();
+      }
+    }, AGENT_TYPING_MS + 100);
+  } else {
+    remoteAgentTyping.delete(agent.id);
+  }
+  typingChanged();
+}
+
+function typingChanged() {
+  refreshCallChat();
+  if (channelsById.get(activeChannelId)?.room) renderChannelMessages();
+}
+
+// Who is writing in the team room, as seen from another chat: people, and
+// colleagues that run on somebody else's chat (those running here are shown
+// by the channel view itself).
+function othersTypingNames() {
+  const now = Date.now();
+  const people = [...peopleTyping].filter(([, until]) => until > now).map(([id]) => roomMemberName(id));
+  const agents = [...remoteAgentTyping].filter(([id, a]) => a.until > now && !channelTyping.has(id)).map(([, a]) => a.name);
+  return [...people, ...agents];
+}
+
+// "Ana, Anton are typing…" for the call chat panel: all of them.
+function roomTypingNames(channelId) {
+  const colleagues = [...channelTyping].filter(([, ch]) => ch === channelId).map(([id]) => colleaguesById.get(id)?.name || id);
+  return [...othersTypingNames(), ...colleagues];
+}
+
+const typingLine = (names) => (names.length ? `${names.join(', ')} ${names.length > 1 ? 'are' : 'is'} typing…` : '');
+
 // The team chat next to the call, like the chat panel of other call apps: the
 // messages of #team and a box to write in. One panel element, moved between
 // the page and the pop-out window; the text typed into it stays.
@@ -4252,6 +4345,7 @@ function callChatPanel() {
     const ta = document.createElement('textarea');
     ta.rows = 2;
     ta.placeholder = 'Message #team… (@name brings a colleague in)';
+    ta.addEventListener('input', announceTyping);
     ta.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
@@ -4292,10 +4386,17 @@ function callChatPanel() {
           roomYouId=${youId}
         />`;
       })}
+      ${typingLine(roomTypingNames(id)) ? html`<div class="typing-indicator" role="status">${typingLine(roomTypingNames(id))}</div>` : null}
     <//>`,
     callChatEl.list,
   );
+  if (callChatEl.stick) callChatEl.list.scrollTop = callChatEl.list.scrollHeight;
   return callChatEl;
+}
+
+// The open chat panel draws again (a message, someone writing); nothing else in the call moves.
+function refreshCallChat() {
+  if (callChatOpen && callChatEl?.isConnected && callChatId()) callChatPanel();
 }
 
 function renderCall(state) {
@@ -6007,6 +6108,9 @@ function renderChannelMessages({ forceScrollToBottom = false } = {}) {
           <//>
         `
       )}
+      ${isRoom && othersTypingNames().length
+        ? html`<div class="typing-indicator" role="status">${typingLine(othersTypingNames())}</div>`
+        : null}
       ${permissionEntries.map(
         (permission) => html`<${PermissionCard}
           key=${channelKey(permission.colleagueId, permission.channelId)}
@@ -7445,6 +7549,7 @@ function autoResizeComposer() {
 }
 
 input.addEventListener('input', () => {
+  if (channelsById.get(activeChannelId)?.room) announceTyping();
   autoResizeComposer();
   if (currentSlashToken()) {
     refreshSlashList();
