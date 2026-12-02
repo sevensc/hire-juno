@@ -9450,6 +9450,10 @@
         renderSidebar();
       }
       if (update.channelId === activeChannelId) renderChannelMessages({ forceScrollToBottom: update.senderId === "you" });
+      if (call.state().joined && update.channelId === callChatId()) {
+        if (!callChatOpen && update.senderId !== "you" && update.senderId !== "system") callChatUnread += 1;
+        renderCall(call.state());
+      }
       return;
     }
     if (update.type === "session_info" || update.type === "usage") {
@@ -9943,6 +9947,94 @@
     });
   } catch {
   }
+  var callChatOpen = false;
+  var callChatUnread = 0;
+  var callChatEl = null;
+  var callChatId = () => [...channelsById.values()].find((c3) => c3.room)?.id || null;
+  function sendCallChat() {
+    const id = callChatId();
+    const ta = callChatEl?.ta;
+    const text2 = ta?.value.trim();
+    if (!id || !text2 || socket.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify({ type: "channel_message", channelId: id, text: text2, attachments: [] }));
+    ta.value = "";
+  }
+  function callChatPanel() {
+    if (!callChatEl) {
+      const panel = document.createElement("aside");
+      panel.className = "call-chat";
+      const head = document.createElement("div");
+      head.className = "call-chat__head";
+      const title = document.createElement("span");
+      title.textContent = "#team";
+      const close = document.createElement("button");
+      close.type = "button";
+      close.className = "call-chat__close";
+      close.textContent = "Close";
+      close.addEventListener("click", () => {
+        callChatOpen = false;
+        renderCall(call.state());
+      });
+      head.append(title, close);
+      const list2 = document.createElement("div");
+      list2.className = "call-chat__list";
+      panel.stick = true;
+      list2.addEventListener("scroll", () => {
+        panel.stick = list2.scrollHeight - list2.scrollTop - list2.clientHeight < 80;
+      });
+      const form2 = document.createElement("form");
+      form2.className = "call-chat__form";
+      const ta = document.createElement("textarea");
+      ta.rows = 2;
+      ta.placeholder = "Message #team\u2026 (@name brings a colleague in)";
+      ta.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+          event.preventDefault();
+          sendCallChat();
+        }
+      });
+      const send = document.createElement("button");
+      send.type = "submit";
+      send.textContent = "Send";
+      form2.append(ta, send);
+      form2.addEventListener("submit", (event) => {
+        event.preventDefault();
+        sendCallChat();
+      });
+      panel.append(head, list2, form2);
+      panel.list = list2;
+      panel.ta = ta;
+      callChatEl = panel;
+    }
+    const id = callChatId();
+    const youId = channelsById.get(id)?.room?.you?.id || null;
+    const items = (channelMessages.get(id) || []).filter((item) => !item.pending).slice(-60);
+    R(
+      m2`<${S}>
+      ${items.map((item, i3) => {
+        const isYou = item.senderId === "you";
+        const isSystem = item.senderId === "system";
+        const sender = isYou || isSystem ? null : colleaguesById.get(item.senderId) || (item.senderName ? { id: item.senderId, name: item.senderName, hasAvatar: false } : null);
+        return m2`<${MessageRow}
+          key=${item.roomId ?? `i${i3}`}
+          role=${isYou ? "you" : isSystem ? "system" : "colleague"}
+          avatarColleague=${sender}
+          accent=${item.senderId.startsWith("human:") ? personColor(item.senderId) : null}
+          nameTag=${item.senderName || sender?.name || null}
+          item=${{ ...item, trail: void 0 }}
+          toolText=${item.text}
+          onToggle=${() => {
+        }}
+          onToggleTrailEntry=${() => {
+        }}
+          roomYouId=${youId}
+        />`;
+      })}
+    <//>`,
+      callChatEl.list
+    );
+    return callChatEl;
+  }
   function renderCall(state) {
     if (activeChannelId && channelsById.get(activeChannelId)?.room) renderPaneHeader();
     callOverlayEl.hidden = !state.joined;
@@ -9952,6 +10044,8 @@
       callPopWindow?.close();
       callPopWindow = null;
       callPopRoot = null;
+      callChatOpen = false;
+      callChatUnread = 0;
       callOverlayEl.innerHTML = "";
       callVideos.clear();
       return;
@@ -10097,6 +10191,11 @@
         (state.screen ? call.stopScreen() : call.shareScreen()).catch(() => {
         });
       })] : [],
+      ...callChatId() ? [control(callChatOpen ? "Hide chat" : `Chat${callChatUnread ? ` (${callChatUnread})` : ""}`, true, () => {
+        callChatOpen = !callChatOpen;
+        if (callChatOpen) callChatUnread = 0;
+        renderCall(call.state());
+      })] : [],
       control("Leave", true, leave, " call-control--leave")
     );
     const canTranscribe = !/iPhone|iPad|Android/.test(navigator.userAgent);
@@ -10119,12 +10218,34 @@
       others.length ? `Transcription running (${others.join(", ")}).` : "",
       callPopupBlocked ? "The browser blocked the new window. Allow pop-ups for this page and try again." : ""
     ].filter(Boolean).join(" ");
+    const layout = document.createElement("div");
+    layout.className = "call-layout";
+    const column = document.createElement("div");
+    column.className = "call-main";
+    column.append(stage, status, controls);
+    layout.append(column);
+    let panel = null;
+    let hadFocus = false;
+    let selection = [0, 0];
+    if (callChatOpen && callChatId()) {
+      panel = callChatPanel();
+      hadFocus = panel.ta.isConnected && panel.ta.getRootNode().activeElement === panel.ta;
+      selection = [panel.ta.selectionStart, panel.ta.selectionEnd];
+      layout.append(panel);
+    }
     if (inPop) {
-      callPopRoot.replaceChildren(stage, status, controls);
+      callPopRoot.replaceChildren(layout);
       callOverlayEl.hidden = true;
       callOverlayEl.replaceChildren();
     } else {
-      callOverlayEl.replaceChildren(stage, status, controls);
+      callOverlayEl.replaceChildren(layout);
+    }
+    if (panel) {
+      if (panel.stick) panel.list.scrollTop = panel.list.scrollHeight;
+      if (hadFocus) {
+        panel.ta.focus();
+        panel.ta.setSelectionRange(selection[0], selection[1]);
+      }
     }
     resumeCallVideos(tiles);
   }

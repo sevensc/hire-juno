@@ -3565,6 +3565,11 @@ const handleSocketMessage = (event) => {
     }
     // Your own message (it comes back from the server): the list goes down to it.
     if (update.channelId === activeChannelId) renderChannelMessages({ forceScrollToBottom: update.senderId === 'you' });
+    // The chat next to a running call shows it too; closed, it counts it.
+    if (call.state().joined && update.channelId === callChatId()) {
+      if (!callChatOpen && update.senderId !== 'you' && update.senderId !== 'system') callChatUnread += 1;
+      renderCall(call.state());
+    }
     return;
   }
 
@@ -4207,6 +4212,92 @@ try {
   // the browser does not know this action
 }
 
+// The team chat next to the call, like the chat panel of other call apps: the
+// messages of #team and a box to write in. One panel element, moved between
+// the page and the pop-out window; the text typed into it stays.
+let callChatOpen = false;
+let callChatUnread = 0;
+let callChatEl = null;
+const callChatId = () => [...channelsById.values()].find((c) => c.room)?.id || null;
+
+function sendCallChat() {
+  const id = callChatId();
+  const ta = callChatEl?.ta;
+  const text = ta?.value.trim();
+  if (!id || !text || socket.readyState !== WebSocket.OPEN) return;
+  socket.send(JSON.stringify({ type: 'channel_message', channelId: id, text, attachments: [] }));
+  ta.value = '';
+}
+
+function callChatPanel() {
+  if (!callChatEl) {
+    const panel = document.createElement('aside');
+    panel.className = 'call-chat';
+    const head = document.createElement('div');
+    head.className = 'call-chat__head';
+    const title = document.createElement('span');
+    title.textContent = '#team';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'call-chat__close';
+    close.textContent = 'Close';
+    close.addEventListener('click', () => { callChatOpen = false; renderCall(call.state()); });
+    head.append(title, close);
+    const list = document.createElement('div');
+    list.className = 'call-chat__list';
+    panel.stick = true;
+    list.addEventListener('scroll', () => { panel.stick = list.scrollHeight - list.scrollTop - list.clientHeight < 80; });
+    const form = document.createElement('form');
+    form.className = 'call-chat__form';
+    const ta = document.createElement('textarea');
+    ta.rows = 2;
+    ta.placeholder = 'Message #team… (@name brings a colleague in)';
+    ta.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        sendCallChat();
+      }
+    });
+    const send = document.createElement('button');
+    send.type = 'submit';
+    send.textContent = 'Send';
+    form.append(ta, send);
+    form.addEventListener('submit', (event) => { event.preventDefault(); sendCallChat(); });
+    panel.append(head, list, form);
+    panel.list = list;
+    panel.ta = ta;
+    callChatEl = panel;
+  }
+  const id = callChatId();
+  const youId = channelsById.get(id)?.room?.you?.id || null;
+  const items = (channelMessages.get(id) || []).filter((item) => !item.pending).slice(-60);
+  render(
+    html`<${Fragment}>
+      ${items.map((item, i) => {
+        const isYou = item.senderId === 'you';
+        const isSystem = item.senderId === 'system';
+        const sender = isYou || isSystem
+          ? null
+          : colleaguesById.get(item.senderId) || (item.senderName ? { id: item.senderId, name: item.senderName, hasAvatar: false } : null);
+        return html`<${MessageRow}
+          key=${item.roomId ?? `i${i}`}
+          role=${isYou ? 'you' : isSystem ? 'system' : 'colleague'}
+          avatarColleague=${sender}
+          accent=${item.senderId.startsWith('human:') ? personColor(item.senderId) : null}
+          nameTag=${item.senderName || sender?.name || null}
+          item=${{ ...item, trail: undefined }}
+          toolText=${item.text}
+          onToggle=${() => {}}
+          onToggleTrailEntry=${() => {}}
+          roomYouId=${youId}
+        />`;
+      })}
+    <//>`,
+    callChatEl.list,
+  );
+  return callChatEl;
+}
+
 function renderCall(state) {
   if (activeChannelId && channelsById.get(activeChannelId)?.room) renderPaneHeader();
   callOverlayEl.hidden = !state.joined;
@@ -4216,6 +4307,8 @@ function renderCall(state) {
     callPopWindow?.close();
     callPopWindow = null;
     callPopRoot = null;
+    callChatOpen = false;
+    callChatUnread = 0;
     callOverlayEl.innerHTML = '';
     callVideos.clear();
     return;
@@ -4376,6 +4469,13 @@ function renderCall(state) {
           (state.screen ? call.stopScreen() : call.shareScreen()).catch(() => {});
         })]
       : []),
+    ...(callChatId()
+      ? [control(callChatOpen ? 'Hide chat' : `Chat${callChatUnread ? ` (${callChatUnread})` : ''}`, true, () => {
+          callChatOpen = !callChatOpen;
+          if (callChatOpen) callChatUnread = 0;
+          renderCall(call.state());
+        })]
+      : []),
     control('Leave', true, leave, ' call-control--leave'),
   );
   // Transcription runs on a computer only: too heavy for a phone.
@@ -4401,12 +4501,35 @@ function renderCall(state) {
     others.length ? `Transcription running (${others.join(', ')}).` : '',
     callPopupBlocked ? 'The browser blocked the new window. Allow pop-ups for this page and try again.' : '',
   ].filter(Boolean).join(' ');
+  const layout = document.createElement('div');
+  layout.className = 'call-layout';
+  const column = document.createElement('div');
+  column.className = 'call-main';
+  column.append(stage, status, controls);
+  layout.append(column);
+  let panel = null;
+  let hadFocus = false;
+  let selection = [0, 0];
+  if (callChatOpen && callChatId()) {
+    panel = callChatPanel();
+    // Moving the panel drops the focus; give it back afterwards.
+    hadFocus = panel.ta.isConnected && panel.ta.getRootNode().activeElement === panel.ta;
+    selection = [panel.ta.selectionStart, panel.ta.selectionEnd];
+    layout.append(panel);
+  }
   if (inPop) {
-    callPopRoot.replaceChildren(stage, status, controls);
+    callPopRoot.replaceChildren(layout);
     callOverlayEl.hidden = true;
     callOverlayEl.replaceChildren();
   } else {
-    callOverlayEl.replaceChildren(stage, status, controls);
+    callOverlayEl.replaceChildren(layout);
+  }
+  if (panel) {
+    if (panel.stick) panel.list.scrollTop = panel.list.scrollHeight;
+    if (hadFocus) {
+      panel.ta.focus();
+      panel.ta.setSelectionRange(selection[0], selection[1]);
+    }
   }
   resumeCallVideos(tiles);
 }
