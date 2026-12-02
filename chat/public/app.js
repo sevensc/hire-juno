@@ -6016,8 +6016,49 @@
     return Boolean(hidden);
   }
 
+  // chat/src/call-quality.js
+  var VIDEO_PRESETS = {
+    low: { label: "Low (360p)", width: 640, height: 360, frameRate: 24, maxBitrate: 6e5 },
+    standard: { label: "Standard (480p)", width: 854, height: 480, frameRate: 30, maxBitrate: 1e6 },
+    high: { label: "High (720p)", width: 1280, height: 720, frameRate: 30, maxBitrate: 18e5 },
+    full: { label: "Full HD (1080p)", width: 1920, height: 1080, frameRate: 30, maxBitrate: 35e5 }
+  };
+  var AUDIO_PRESETS = {
+    standard: { label: "Standard (32 kbit/s)", maxBitrate: 32e3 },
+    high: { label: "High (64 kbit/s)", maxBitrate: 64e3 },
+    studio: { label: "Studio (128 kbit/s)", maxBitrate: 128e3 }
+  };
+  function defaultQuality(onPhone2 = false) {
+    return { video: onPhone2 ? "standard" : "high", audio: "high" };
+  }
+  function cleanQuality(value, onPhone2 = false) {
+    const fallback = defaultQuality(onPhone2);
+    return {
+      video: Object.hasOwn(VIDEO_PRESETS, value?.video) ? value.video : fallback.video,
+      audio: Object.hasOwn(AUDIO_PRESETS, value?.audio) ? value.audio : fallback.audio
+    };
+  }
+  function cameraConstraints(quality) {
+    const p3 = VIDEO_PRESETS[quality.video] || VIDEO_PRESETS.high;
+    return { width: { ideal: p3.width }, height: { ideal: p3.height }, frameRate: { ideal: p3.frameRate } };
+  }
+  async function limitSender(sender, { maxBitrate, maxFramerate }) {
+    if (!sender?.getParameters || !sender.setParameters) return false;
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings?.length) params.encodings = [{}];
+      params.encodings[0].maxBitrate = maxBitrate;
+      if (maxFramerate) params.encodings[0].maxFramerate = maxFramerate;
+      await sender.setParameters(params);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   // chat/src/call.js
-  function createCallController({ sendSignal, fetchIce, onChange, loadBlur, loadNoise }) {
+  function createCallController({ sendSignal, fetchIce, onChange, loadBlur, loadNoise, quality: initialQuality }) {
+    let quality = cleanQuality(initialQuality);
     const tab = Math.random().toString(36).slice(2, 10);
     let me = null;
     let local = null;
@@ -6054,6 +6095,7 @@
         transcribedBy: [...new Set(transcribing.values())],
         micOn,
         camOn,
+        quality,
         canBlur: Boolean(loadBlur),
         blurOn,
         blurBusy,
@@ -6114,6 +6156,7 @@
         if (pc.connectionState === "connected") {
           clearTimeout(peer.timer);
           attempts.delete(k3);
+          limitPeer(peer);
           changed();
         } else if (["failed", "closed"].includes(pc.connectionState)) {
           if (peers.get(k3) === peer) retry(k3, peer);
@@ -6121,6 +6164,12 @@
       };
       changed();
       return peer;
+    }
+    function limitPeer(peer) {
+      const v3 = VIDEO_PRESETS[quality.video];
+      const a3 = AUDIO_PRESETS[quality.audio];
+      limitSender(peer.camSender, { maxBitrate: v3.maxBitrate, maxFramerate: v3.frameRate });
+      limitSender(peer.micSender, { maxBitrate: a3.maxBitrate });
     }
     function retry(k3, peer) {
       const { member, tab: peerTab } = peer;
@@ -6271,6 +6320,15 @@
       onSignal(from, data) {
         handle(from, data).catch((err) => console.warn(`call: signal ${data?.kind} from ${from} failed:`, err));
       },
+      // Changes the quality during the call (or before it): the camera is asked
+      // for the new size, every connection gets the new limits.
+      async setQuality(next) {
+        quality = cleanQuality({ ...quality, ...next });
+        if (joined && rawCam?.applyConstraints) await rawCam.applyConstraints(cameraConstraints(quality)).catch(() => {
+        });
+        for (const peer of peers.values()) limitPeer(peer);
+        changed();
+      },
       // Asks whether a call is running (when the team room is opened).
       probe() {
         sendSignal("*", { kind: "probe", tab });
@@ -6280,7 +6338,7 @@
         const ice = await fetchIce();
         me = ice.you?.id || "me";
         iceServers = ice.iceServers || [];
-        local = await navigator.mediaDevices.getUserMedia({ audio: true, video: { facingMode: "user" } });
+        local = await navigator.mediaDevices.getUserMedia({ audio: true, video: { facingMode: "user", ...cameraConstraints(quality) } });
         rawCam = local.getVideoTracks()[0] || null;
         rawMic = local.getAudioTracks()[0] || null;
         noiseOn = false;
@@ -10039,6 +10097,44 @@
     return [...othersTypingNames(), ...colleagues];
   }
   var typingLine = (names) => names.length ? `${names.join(", ")} ${names.length > 1 ? "are" : "is"} typing\u2026` : "";
+  var callQualityOpen = false;
+  var callQualityEl = null;
+  function callQualityPanel(state) {
+    if (!callQualityEl) {
+      const panel = document.createElement("div");
+      panel.className = "call-quality";
+      const field = (labelText, presets, key) => {
+        const label = document.createElement("label");
+        const name = document.createElement("span");
+        name.textContent = labelText;
+        const select = document.createElement("select");
+        for (const [value, preset] of Object.entries(presets)) {
+          const option = document.createElement("option");
+          option.value = value;
+          option.textContent = preset.label;
+          select.appendChild(option);
+        }
+        select.addEventListener("change", () => {
+          const next = { ...call.state().quality, [key]: select.value };
+          callQualityPreference.set(next);
+          call.setQuality(next);
+        });
+        label.append(name, select);
+        return { label, select };
+      };
+      const video = field("Video", VIDEO_PRESETS, "video");
+      const sound = field("Sound", AUDIO_PRESETS, "audio");
+      const hint = document.createElement("small");
+      hint.textContent = "Everyone in the call is sent your picture separately: higher quality uses more of your upload.";
+      panel.append(video.label, sound.label, hint);
+      panel.videoSelect = video.select;
+      panel.soundSelect = sound.select;
+      callQualityEl = panel;
+    }
+    callQualityEl.videoSelect.value = state.quality.video;
+    callQualityEl.soundSelect.value = state.quality.audio;
+    return callQualityEl;
+  }
   var callChatOpen = false;
   var callChatUnread = 0;
   var callChatEl = null;
@@ -10289,6 +10385,10 @@
         (state.screen ? call.stopScreen() : call.shareScreen()).catch(() => {
         });
       })] : [],
+      control("Quality", !callQualityOpen, () => {
+        callQualityOpen = !callQualityOpen;
+        renderCall(call.state());
+      }),
       ...callChatId() ? [control(callChatOpen ? "Hide chat" : `Chat${callChatUnread ? ` (${callChatUnread})` : ""}`, true, () => {
         callChatOpen = !callChatOpen;
         if (callChatOpen) callChatUnread = 0;
@@ -10320,7 +10420,7 @@
     layout.className = "call-layout";
     const column = document.createElement("div");
     column.className = "call-main";
-    column.append(stage, status, controls);
+    column.append(stage, ...callQualityOpen ? [callQualityPanel(state)] : [], status, controls);
     layout.append(column);
     let panel = null;
     let hadFocus = false;
@@ -10824,7 +10924,23 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
       }
     }
   };
+  var callQualityPreference = {
+    get() {
+      try {
+        return cleanQuality(JSON.parse(localStorage.getItem("callQuality")), onPhone);
+      } catch {
+        return cleanQuality(null, onPhone);
+      }
+    },
+    set(quality) {
+      try {
+        localStorage.setItem("callQuality", JSON.stringify(quality));
+      } catch {
+      }
+    }
+  };
   var call = createCallController({
+    quality: callQualityPreference.get(),
     sendSignal: (to, data) => {
       if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "call_signal", to, data }));
     },
