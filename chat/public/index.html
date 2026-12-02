@@ -24,6 +24,10 @@ try {
     document.querySelector('meta[name="color-scheme"]').setAttribute('content', t);
   }
 } catch (e) {}
+// Hide what colleagues are doing (settings): same idea, key from chat/src/hide-activity.js.
+try {
+  if (localStorage.getItem('hire-juno-chat:hide-activity') === '1') document.documentElement.classList.add('hide-activity');
+} catch (e) {}
 </script>
 <link rel="stylesheet" href="styles.css" />
 <!-- PWA support so the page passes as an app on iPhone. The
@@ -325,6 +329,13 @@ try {
           <label><input type="radio" name="theme" value="dark" /><span>Dark</span></label>
         </div>
       </fieldset>
+    </section>
+    <section>
+      <h3>Colleagues' activity</h3>
+      <label id="hide-activity-row" class="settings-check">
+        <input id="hide-activity-input" type="checkbox" />
+        <span>Hide what colleagues are doing in the chats (thinking, tool steps). You only see "typing…" and the answer.</span>
+      </label>
     </section>
     <section>
       <h3>Branding</h3>

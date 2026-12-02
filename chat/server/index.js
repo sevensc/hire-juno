@@ -1508,9 +1508,17 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
         });
       };
       broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'channel_typing', active: true });
+      // The turn runs here, so only this person's chat knows she is writing;
+      // the others hear it through the room (nothing stored), renewed while
+      // she works so a lost "done" does not leave it standing.
+      const tellRoom = (active) => roomConnection?.signal('*', { kind: 'agent_typing', tab: 'typing', agent: { id: colleague.id, name: colleague.name }, active });
+      tellRoom(true);
+      const renew = setInterval(() => tellRoom(true), 20000);
       try {
         await adapter.sendMessage(prompt, attachments);
       } finally {
+        clearInterval(renew);
+        tellRoom(false);
         broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'channel_typing', active: false });
       }
     };

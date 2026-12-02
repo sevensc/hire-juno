@@ -93,6 +93,12 @@ body { overscroll-behavior: none; }
 .tool-detail,
 .diagram__canvas,
 .trail-box { overscroll-behavior: contain; }
+/* Settings → "Hide what colleagues are doing": the thinking bubble, the box
+   of tool steps (live and in finished messages) and a bare tool line. What
+   stays: "typing…", the answer and every permission question. */
+html.hide-activity .trail-box,
+html.hide-activity .message--thinking,
+html.hide-activity .message:has(> .tool-use-line) { display: none; }
 
 /* One focus indicator for the whole app. Before this the stylesheet
    carried exactly one focus rule (#sidebar-search, further down) and
