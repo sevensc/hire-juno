@@ -18,13 +18,16 @@
 // second channel (no new negotiation needed), so the others see the
 // camera and the screen at the same time.
 
+import { AUDIO_PRESETS, VIDEO_PRESETS, cameraConstraints, cleanQuality, limitSender } from './call-quality.js';
+
 // The background blur is optional: `loadBlur(track)` gives back
 // { track, stop } with a blurred version of the camera track (see
 // background-blur.js). Without it the call has no blur.
 // The noise filter is optional too: `loadNoise(track)` gives back
 // { track, stop } with a quieter version of the microphone track (see
 // noise-suppression.js).
-export function createCallController({ sendSignal, fetchIce, onChange, loadBlur, loadNoise }) {
+export function createCallController({ sendSignal, fetchIce, onChange, loadBlur, loadNoise, quality: initialQuality }) {
+  let quality = cleanQuality(initialQuality);
   const tab = Math.random().toString(36).slice(2, 10);
   let me = null; // room member id of this person
   let local = null; // MediaStream
@@ -63,6 +66,7 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
       transcribedBy: [...new Set(transcribing.values())],
       micOn,
       camOn,
+      quality,
       canBlur: Boolean(loadBlur),
       blurOn,
       blurBusy,
@@ -127,6 +131,7 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
       if (pc.connectionState === 'connected') {
         clearTimeout(peer.timer);
         attempts.delete(k);
+        limitPeer(peer);
         changed();
       } else if (['failed', 'closed'].includes(pc.connectionState)) {
         if (peers.get(k) === peer) retry(k, peer);
@@ -134,6 +139,14 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
     };
     changed();
     return peer;
+  }
+
+  // The chosen quality as limits on what one connection sends.
+  function limitPeer(peer) {
+    const v = VIDEO_PRESETS[quality.video];
+    const a = AUDIO_PRESETS[quality.audio];
+    limitSender(peer.camSender, { maxBitrate: v.maxBitrate, maxFramerate: v.frameRate });
+    limitSender(peer.micSender, { maxBitrate: a.maxBitrate });
   }
 
   // Sets up the connection to a tab in the call again, up to three times.
@@ -298,6 +311,14 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
     onSignal(from, data) {
       handle(from, data).catch((err) => console.warn(`call: signal ${data?.kind} from ${from} failed:`, err));
     },
+    // Changes the quality during the call (or before it): the camera is asked
+    // for the new size, every connection gets the new limits.
+    async setQuality(next) {
+      quality = cleanQuality({ ...quality, ...next });
+      if (joined && rawCam?.applyConstraints) await rawCam.applyConstraints(cameraConstraints(quality)).catch(() => {});
+      for (const peer of peers.values()) limitPeer(peer);
+      changed();
+    },
     // Asks whether a call is running (when the team room is opened).
     probe() {
       sendSignal('*', { kind: 'probe', tab });
@@ -307,7 +328,7 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
       const ice = await fetchIce();
       me = ice.you?.id || 'me';
       iceServers = ice.iceServers || [];
-      local = await navigator.mediaDevices.getUserMedia({ audio: true, video: { facingMode: 'user' } });
+      local = await navigator.mediaDevices.getUserMedia({ audio: true, video: { facingMode: 'user', ...cameraConstraints(quality) } });
       rawCam = local.getVideoTracks()[0] || null;
       rawMic = local.getAudioTracks()[0] || null;
       noiseOn = false;

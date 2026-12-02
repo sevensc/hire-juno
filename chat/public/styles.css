@@ -2881,6 +2881,10 @@ button.session-list__row:active { background: var(--bg-message); }
   color: #fff;
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
+.call-quality { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.25rem; padding: 0.5rem 0.75rem; background: #1b1b1f; color: #fff; font-size: 0.9rem; }
+.call-quality label { display: flex; align-items: center; gap: 0.5rem; }
+.call-quality select { font: inherit; padding: 0.25rem 0.4rem; border-radius: 6px; border: 1px solid #555; background: #2a2a30; color: #fff; }
+.call-quality small { flex-basis: 100%; opacity: 0.7; }
 .call-layout { flex: 1; display: flex; min-height: 0; position: relative; }
 .call-main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .call-chat {

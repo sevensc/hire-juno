@@ -24,6 +24,7 @@ import { limitNoticeText } from './limit-notice.js';
 import { applyTheme, readThemePreference, writeThemePreference } from './theme.js';
 import { applyHideActivity, readHideActivity, writeHideActivity } from './hide-activity.js';
 import { createCallController } from './call.js';
+import { AUDIO_PRESETS, VIDEO_PRESETS, cleanQuality } from './call-quality.js';
 import { plainTextField } from './plain-field.js';
 import { createTranscriber, transcriptArtifact, saveTranscriptBackup, loadTranscriptBackup, clearTranscriptBackup } from './transcribe.js';
 import { createWakeListener } from './wake-word.js';
@@ -4305,6 +4306,47 @@ function roomTypingNames(channelId) {
 
 const typingLine = (names) => (names.length ? `${names.join(', ')} ${names.length > 1 ? 'are' : 'is'} typing…` : '');
 
+// The quality choices of the call (picture size, voice bit rate): one panel
+// element, kept while the call view redraws so an open list is not closed.
+let callQualityOpen = false;
+let callQualityEl = null;
+function callQualityPanel(state) {
+  if (!callQualityEl) {
+    const panel = document.createElement('div');
+    panel.className = 'call-quality';
+    const field = (labelText, presets, key) => {
+      const label = document.createElement('label');
+      const name = document.createElement('span');
+      name.textContent = labelText;
+      const select = document.createElement('select');
+      for (const [value, preset] of Object.entries(presets)) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = preset.label;
+        select.appendChild(option);
+      }
+      select.addEventListener('change', () => {
+        const next = { ...call.state().quality, [key]: select.value };
+        callQualityPreference.set(next);
+        call.setQuality(next);
+      });
+      label.append(name, select);
+      return { label, select };
+    };
+    const video = field('Video', VIDEO_PRESETS, 'video');
+    const sound = field('Sound', AUDIO_PRESETS, 'audio');
+    const hint = document.createElement('small');
+    hint.textContent = 'Everyone in the call is sent your picture separately: higher quality uses more of your upload.';
+    panel.append(video.label, sound.label, hint);
+    panel.videoSelect = video.select;
+    panel.soundSelect = sound.select;
+    callQualityEl = panel;
+  }
+  callQualityEl.videoSelect.value = state.quality.video;
+  callQualityEl.soundSelect.value = state.quality.audio;
+  return callQualityEl;
+}
+
 // The team chat next to the call, like the chat panel of other call apps: the
 // messages of #team and a box to write in. One panel element, moved between
 // the page and the pop-out window; the text typed into it stays.
@@ -4570,6 +4612,7 @@ function renderCall(state) {
           (state.screen ? call.stopScreen() : call.shareScreen()).catch(() => {});
         })]
       : []),
+    control('Quality', !callQualityOpen, () => { callQualityOpen = !callQualityOpen; renderCall(call.state()); }),
     ...(callChatId()
       ? [control(callChatOpen ? 'Hide chat' : `Chat${callChatUnread ? ` (${callChatUnread})` : ''}`, true, () => {
           callChatOpen = !callChatOpen;
@@ -4606,7 +4649,7 @@ function renderCall(state) {
   layout.className = 'call-layout';
   const column = document.createElement('div');
   column.className = 'call-main';
-  column.append(stage, status, controls);
+  column.append(stage, ...(callQualityOpen ? [callQualityPanel(state)] : []), status, controls);
   layout.append(column);
   let panel = null;
   let hadFocus = false;
@@ -5154,7 +5197,18 @@ const callNoisePreference = {
   },
 };
 
+// Video and sound quality of a call: the person's choice, kept per browser.
+const callQualityPreference = {
+  get() {
+    try { return cleanQuality(JSON.parse(localStorage.getItem('callQuality')), onPhone); } catch { return cleanQuality(null, onPhone); }
+  },
+  set(quality) {
+    try { localStorage.setItem('callQuality', JSON.stringify(quality)); } catch { /* not remembered */ }
+  },
+};
+
 const call = createCallController({
+  quality: callQualityPreference.get(),
   sendSignal: (to, data) => {
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'call_signal', to, data }));
   },
