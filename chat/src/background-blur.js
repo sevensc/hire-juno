@@ -7,7 +7,9 @@ import { FilesetResolver, ImageSegmenter } from '@mediapipe/tasks-vision';
 
 const VENDOR = 'vendor/mediapipe/';
 const FRAME_MS = 40; // 25 frames per second at most
-const BLUR_DIVISOR = 14; // the background is drawn this much smaller, then scaled back up
+const BLUR_DIVISOR = 14; // fallback: the background is drawn this much smaller, then scaled back up
+const WORK_DIVISOR = 4; // the real blur runs on a picture this much smaller than the camera's
+const MASK_KEEP = 0.35; // share of the previous mask kept in each new one (calms the edge)
 
 let segmenterPromise = null;
 
@@ -39,6 +41,14 @@ function canvas(width, height) {
   return c;
 }
 
+// Whether this browser can blur what a canvas draws (`filter`). Safari could
+// not for a long time; there the shrunk-and-enlarged picture is used.
+function canvasFilterWorks() {
+  const ctx = canvas(1, 1).getContext('2d');
+  ctx.filter = 'blur(1px)';
+  return ctx.filter === 'blur(1px)';
+}
+
 // A timer that is not slowed down while the tab is in the background (timers
 // in a worker are not), so the others keep seeing the blurred picture.
 function startTicker(onTick) {
@@ -53,8 +63,9 @@ function startTicker(onTick) {
 // Takes the camera's video track, gives back { track, stop }: a track with
 // the same picture and a blurred background. `base` is the page's URL, the
 // model and runtime files are loaded relative to it.
-export async function startBlur(source, base = document.baseURI) {
-  const segmenter = await loadSegmenter(base);
+export async function startBlur(source, base = document.baseURI, { segmenter: given = null } = {}) {
+  const segmenter = given || (await loadSegmenter(base));
+  const useFilter = canvasFilterWorks();
 
   const settings = source.getSettings();
   const width = settings.width || 640;
@@ -74,11 +85,18 @@ export async function startBlur(source, base = document.baseURI) {
   const midCtx = mid.getContext('2d');
   smallCtx.imageSmoothingQuality = 'high';
   midCtx.imageSmoothingQuality = 'high';
+  // The real blur: the picture shrunk once, blurred there, scaled up once.
+  const work = canvas(Math.max(8, Math.round(width / WORK_DIVISOR)), Math.max(8, Math.round(height / WORK_DIVISOR)));
+  const workCtx = work.getContext('2d');
+  workCtx.imageSmoothingQuality = 'high';
+  const blurRadius = Math.max(3, Math.round(work.width / 70)); // pixels of the small picture
+  const edgeRadius = Math.max(1, width / 400); // pixels of the full picture
   const person = canvas(width, height);
   const personCtx = person.getContext('2d');
   let maskCanvas = null;
   let maskCtx = null;
   let maskImage = null;
+  let kept = null; // the mask of the frame before, to calm the edge between frames
 
   let lastTime = -1;
   let running = false;
@@ -92,10 +110,15 @@ export async function startBlur(source, base = document.baseURI) {
     }
     const values = mask.getAsFloat32Array();
     const px = maskImage.data;
+    if (!kept || kept.length !== values.length) kept = Float32Array.from(values);
     for (let i = 0; i < values.length; i += 1) {
-      // Sharpen the edge a little: below 0.3 background, above 0.7 person.
-      const v = Math.min(1, Math.max(0, (values[i] - 0.3) / 0.4));
-      px[i * 4 + 3] = v * 255;
+      // Each frame's edge wobbles a little; a part of the last one is kept.
+      kept[i] = values[i] * (1 - MASK_KEEP) + kept[i] * MASK_KEEP;
+      // Below 0.4 background, above 0.8 person, a smooth step between: the
+      // edge sits a little inside the person, so no sharp background shows
+      // at the rim.
+      const t = Math.min(1, Math.max(0, (kept[i] - 0.4) / 0.4));
+      px[i * 4 + 3] = t * t * (3 - 2 * t) * 255;
     }
     maskCtx.putImageData(maskImage, 0, 0);
   }
@@ -117,18 +140,45 @@ export async function startBlur(source, base = document.baseURI) {
       const mask = masks[1] || masks[0];
       if (mask) {
         drawMask(mask);
-        // Background: the picture shrunk and scaled back up looks blurred.
-        smallCtx.drawImage(video, 0, 0, small.width, small.height);
         outCtx.imageSmoothingEnabled = true;
         outCtx.imageSmoothingQuality = 'high';
-        midCtx.drawImage(small, 0, 0, mid.width, mid.height);
-        outCtx.drawImage(mid, 0, 0, width, height);
+        if (useFilter) {
+          // Background: shrunk once, the person cut out (so her colours do not
+          // glow into the surroundings), blurred, scaled up once. A wider blur
+          // underneath fills the gap the cut-out leaves. Drawn a little larger
+          // than the frame so the blur does not fade out at its border.
+          workCtx.globalCompositeOperation = 'source-over';
+          workCtx.filter = 'none';
+          workCtx.clearRect(0, 0, work.width, work.height);
+          workCtx.drawImage(video, 0, 0, work.width, work.height);
+          workCtx.globalCompositeOperation = 'destination-out';
+          workCtx.filter = 'blur(1.5px)';
+          workCtx.drawImage(maskCanvas, 0, 0, work.width, work.height);
+          workCtx.drawImage(maskCanvas, 0, 0, work.width, work.height);
+          workCtx.globalCompositeOperation = 'source-over';
+          workCtx.filter = 'none';
+          midCtx.clearRect(0, 0, mid.width, mid.height);
+          for (const radius of [blurRadius * 4, blurRadius]) {
+            const pad = radius * 3;
+            midCtx.filter = `blur(${radius}px)`;
+            midCtx.drawImage(work, -pad, -pad, mid.width + 2 * pad, mid.height + 2 * pad);
+          }
+          midCtx.filter = 'none';
+          outCtx.drawImage(mid, 0, 0, width, height);
+        } else {
+          // Without a canvas filter: the picture shrunk and scaled back up looks blurred.
+          smallCtx.drawImage(video, 0, 0, small.width, small.height);
+          midCtx.drawImage(small, 0, 0, mid.width, mid.height);
+          outCtx.drawImage(mid, 0, 0, width, height);
+        }
         // Person: the picture cut out by the mask, drawn on top.
         personCtx.globalCompositeOperation = 'source-over';
         personCtx.clearRect(0, 0, width, height);
         personCtx.drawImage(video, 0, 0, width, height);
         personCtx.globalCompositeOperation = 'destination-in';
+        if (useFilter) personCtx.filter = `blur(${edgeRadius}px)`; // a soft edge
         personCtx.drawImage(maskCanvas, 0, 0, width, height);
+        personCtx.filter = 'none';
         outCtx.drawImage(person, 0, 0);
       }
       result.close();
