@@ -3409,6 +3409,17 @@ const handleSocketMessage = (event) => {
     return;
   }
 
+  if (update.type === 'room_artifact_deleted') {
+    for (const [channelId, list] of channelMessages) {
+      const kept = list.filter((m) => !(m.roomId != null && (update.messageIds || []).includes(m.roomId)));
+      if (kept.length !== list.length) channelMessages.set(channelId, kept);
+    }
+    if (!artifactViewerEl.hidden && artifactViewerEl.dataset.artifactId === String(update.id)) closeArtifact();
+    if (activeChannelId && channelsById.get(activeChannelId)?.room) renderChannelMessages();
+    refreshCallChat();
+    return;
+  }
+
   if (update.type === 'room_receipt') {
     const room = roomChannelOf()?.room;
     if (room) {
@@ -3586,6 +3597,10 @@ const handleSocketMessage = (event) => {
     // channel-specific rendering needed. Only ever set for a colleague's
     // own reply: 'you' and 'system' senders never had anything queued
     // under their id.
+    if (awaitingTranscriptEcho && update.artifact && update.senderId === 'you' && update.text === awaitingTranscriptEcho) {
+      awaitingTranscriptEcho = null;
+      clearTranscriptBackup();
+    }
     const trail = channelPendingTrail.get(update.senderId) || [];
     if (channelThinkingStreaming.has(update.senderId)) {
       trail.push({ kind: 'thinking', text: channelThinkingStreaming.get(update.senderId).text });
@@ -5140,6 +5155,7 @@ document.addEventListener('click', (event) => {
 
 async function openArtifact(id) {
   artifactViewerEl.hidden = false;
+  artifactViewerEl.dataset.artifactId = String(id);
   artifactViewerEl.innerHTML = '<div class="artifact-viewer__panel"><p>Loading…</p></div>';
   let artifact = null;
   try {
@@ -5404,6 +5420,7 @@ function closeArtifact() {
   artifactViewerEl.hidden = true;
   artifactViewerEl.innerHTML = '';
   delete artifactViewerEl.dataset.view;
+  delete artifactViewerEl.dataset.artifactId;
 }
 artifactViewerEl.addEventListener('click', (event) => {
   if (event.target === artifactViewerEl) closeArtifact();
@@ -5444,6 +5461,9 @@ const transcriber = createTranscriber({
   },
 });
 let transcriptChannelId = null;
+// The saved copy of a transcript is deleted when the room has it, not when it
+// was sent: the room's own message for the document (its title) is the proof.
+let awaitingTranscriptEcho = null;
 
 async function toggleTranscript() {
   if (transcriber.state().running) {
@@ -5476,7 +5496,7 @@ async function toggleTranscript() {
   if (!backup.lines.length) { clearTranscriptBackup(); return; }
   if (window.confirm(`The page closed during a call; its transcript was saved on this device.\n\n${title} (${backup.lines.length} lines)\n\nPost it to #team now? Cancel keeps it for the next time.`)) {
     socket.send(JSON.stringify({ type: 'room_artifact', kind: 'transcript', title: `${title} (recovered)`, content }));
-    clearTranscriptBackup();
+    awaitingTranscriptEcho = `${title} (recovered)`;
   }
 })();
 
@@ -5487,7 +5507,7 @@ async function finishTranscript() {
   if (!result) return;
   const { title, content } = transcriptArtifact(result);
   socket.send(JSON.stringify({ type: 'room_artifact', kind: 'transcript', title, content }));
-  clearTranscriptBackup();
+  awaitingTranscriptEcho = title;
 }
 
 // The blur is its own file, loaded the first time somebody turns it on.
@@ -6041,7 +6061,7 @@ function GithubCard({ gref }) {
   </div>`;
 }
 
-function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, onToggleTrailEntry, onWithdraw, variant = null, onReply = null, onReact = null, accent = null, onEmoji = null, roomYouId = null, receipt = null }) {
+function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, onToggleTrailEntry, onWithdraw, variant = null, onReply = null, onReact = null, accent = null, onEmoji = null, roomYouId = null, receipt = null, onDelete = null }) {
   const isToolUse = item.toolInput !== undefined;
   const time = formatMessageTime(item.createdAt);
   const reactions = item.reactions || [];
@@ -6122,6 +6142,9 @@ function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, 
                     : null}
                   ${canPick
                     ? html`<button type="button" class="copy-button" aria-label="React to this message" aria-expanded=${picking ? 'true' : 'false'} onClick=${(e) => { e.stopPropagation(); toggleReactionPicker(pickerKey); }}>React</button>`
+                    : null}
+                  ${onDelete
+                    ? html`<button type="button" class="copy-button" aria-label="Delete this document for everybody" onClick=${onDelete}>Delete</button>`
                     : null}
                   ${item.text && !item.artifact
                     ? html`<button type="button" class="copy-button" aria-label="Copy message as Markdown" onClick=${(event) => copyWithFeedback(item.text, event.currentTarget)}>Copy</button>`
@@ -6485,6 +6508,7 @@ function renderChannelMessages({ forceScrollToBottom = false } = {}) {
       roomYouId=${isRoom ? channelsById.get(activeChannelId)?.room?.you?.id || null : null}
       receipt=${isRoom ? receiptLine(item) : null}
       onEmoji=${isRoom && item.roomId != null && !item.pending ? (emoji) => toggleRoomReaction(item.roomId, emoji) : null}
+      onDelete=${isRoom && item.artifact && item.roomId != null ? () => deleteRoomArtifact(item) : null}
     />`;
   };
 
@@ -8139,6 +8163,14 @@ document.addEventListener('keydown', (event) => {
 
 // Shows the message a reply answers, if it is loaded: scrolled into view
 // and lit up for a moment.
+// Deletes a document of the team room (a call transcript, say) and its card,
+// for everyone in the room.
+function deleteRoomArtifact(item) {
+  if (!item.artifact || socket.readyState !== WebSocket.OPEN) return;
+  if (!window.confirm(`Delete “${item.artifact.title}” from the room for everybody? This cannot be undone.`)) return;
+  socket.send(JSON.stringify({ type: 'room_artifact_delete', id: item.artifact.id }));
+}
+
 function jumpToRoomMessage(roomId) {
   const el = messagesEl.querySelector(`.message[data-room-id="${Number(roomId)}"]`);
   if (!el) return;

@@ -1450,6 +1450,12 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
             broadcastRoomMessage(message);
             broadcastRoomUnread();
           },
+          // A document of the room (and its card) was deleted, by anybody.
+          onArtifactDeleted: ({ id, messageIds = [] }) => {
+            roomState.messages = roomState.messages.filter((m) => !messageIds.includes(m.id));
+            broadcast({ type: 'room_artifact_deleted', id, messageIds });
+            broadcastRoomUnread();
+          },
           // Somebody read further in what this person wrote.
           onReceipt: ({ reader, upTo, at }) => {
             const known = roomState.receipts.find((r) => r.reader.id === reader.id);
@@ -2122,6 +2128,11 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
                 }
               }
             }
+            return;
+          }
+
+          if (payload.type === 'room_artifact_delete') {
+            if (roomConnection && Number.isInteger(payload.id)) roomConnection.deleteArtifact(payload.id);
             return;
           }
 

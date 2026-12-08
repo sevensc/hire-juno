@@ -17,7 +17,7 @@ export function readRoomToken(file) {
 // `onSignal(from, data)` (call signalling), `onState(connected)`,
 // `onReactions(messageId, reactions)`.
 // Returns { post(text, agent?), read(upTo), signal(to, data), close() }.
-export function connectRoom({ socketPath, tokenFile, onWelcome, onMessage, onSignal, onState, onCleared, onQuestions, onReactions, onReceipt, onCursor }) {
+export function connectRoom({ socketPath, tokenFile, onWelcome, onMessage, onSignal, onState, onCleared, onQuestions, onReactions, onReceipt, onCursor, onArtifactDeleted }) {
   let ws = null;
   let closed = false;
   let delay = 1000;
@@ -61,6 +61,7 @@ export function connectRoom({ socketPath, tokenFile, onWelcome, onMessage, onSig
       else if (payload.type === 'cleared') onCleared?.();
       else if (payload.type === 'questions') onQuestions?.(payload.questions);
       else if (payload.type === 'reactions') onReactions?.(payload.messageId, payload.reactions);
+      else if (payload.type === 'artifact_deleted') onArtifactDeleted?.(payload);
       else if (payload.type === 'receipt') onReceipt?.(payload);
       else if (payload.type === 'cursor') onCursor?.(payload.upTo);
       else if (payload.type === 'artifact' && waiting.has(payload.ref)) {
@@ -146,6 +147,12 @@ export function connectRoom({ socketPath, tokenFile, onWelcome, onMessage, onSig
     react(messageId, emoji) {
       if (!ws || ws.readyState !== WebSocket.OPEN) return false;
       ws.send(JSON.stringify({ type: 'react', messageId, emoji }));
+      return true;
+    },
+    // Deletes a document of the room and its card, for everyone.
+    deleteArtifact(id) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+      ws.send(JSON.stringify({ type: 'artifact_delete', id }));
       return true;
     },
     // This person has read up to the room message `upTo`.

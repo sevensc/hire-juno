@@ -180,3 +180,33 @@ test('addressed to you: @name, a reply to your message, or a quote; unread ones 
   assert.deepEqual(unreadMentions(list, 3, you), { count: 0, firstId: null });
   assert.deepEqual(unreadMentions([{ ...msg(5, 'for @ben'), memberId: 'ben', agent: { id: 'kim', name: 'Kim' } }], 0, you), { count: 1, firstId: 5 }, 'a colleague of yours addressing you counts');
 });
+
+test('a document and its card can be deleted by hand, for everyone, and nothing else goes with it', async () => {
+  await withRoom(async ({ join }) => {
+    const [ana, ben] = [await join('ana'), await join('ben')];
+    ana.post('keep me');
+    await idOf(ana, 'keep me');
+    ana.ws.send(JSON.stringify({ type: 'artifact', kind: 'transcript', title: 'Call transcript', content: '# Call\nsecret words\n' }));
+    const card = await ana.next((m) => m.type === 'message' && m.message.artifact);
+    const artifactId = card.message.artifact.id;
+    await ben.next((m) => m.type === 'message' && m.message.artifact);
+
+    ben.ws.send(JSON.stringify({ type: 'artifact_delete', id: artifactId }));
+    const told = await ana.next((m) => m.type === 'artifact_deleted');
+    assert.equal(told.id, artifactId);
+    assert.deepEqual(told.messageIds, [card.message.id]);
+    assert.ok(await ben.next((m) => m.type === 'artifact_deleted'));
+
+    // Gone from the history and from the store; the other message stays.
+    const again = await join('ana');
+    assert.deepEqual(again.welcome.messages.map((m) => m.text), ['keep me']);
+    ana.ws.send(JSON.stringify({ type: 'get_artifact', id: artifactId, ref: 7 }));
+    assert.equal((await ana.next((m) => m.type === 'artifact' && m.ref === 7)).artifact, null);
+
+    // Deleting something that is not there changes nothing.
+    ben.ws.send(JSON.stringify({ type: 'artifact_delete', id: 9999 }));
+    ben.ws.send(JSON.stringify({ type: 'artifact_delete', id: 'x' }));
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(ana.inbox.filter((m) => m.type === 'artifact_deleted').length, 0);
+  });
+});
