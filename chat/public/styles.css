@@ -20,6 +20,20 @@
   --auto-mode-border: light-dark(#e0b34d, #6b5220);
   --hiring-mode-bg: light-dark(#eee6ff, #2c2445);
   --hiring-mode-border: light-dark(#8a63d2, #8a63d2);
+  /* The call screen stays dark in both themes, so these are single values
+     rather than light-dark() pairs. Contrast measured in DESIGN.md. */
+  --call-surface: #000;
+  --call-fg: #ffffff;
+  --call-fg-muted: #b8b8c0;
+  --call-control: #26272c;
+  --call-panel: #1c1d21;
+  --call-panel-border: #7a7b84;
+  --call-muted-bg: #ffffff;
+  --call-muted-fg: #1b1b1f;
+  --call-on: #4a6ae6;
+  --call-leave: #c8302c;
+  --call-attention: #f2b33d;
+  --call-attention-fg: #1b1b1f;
 
   /* The device's own notch/home-indicator insets, named once here
      instead of spelled as a bare env() at each use site. Two reasons,
@@ -2877,14 +2891,10 @@ button.session-list__row:active { background: var(--bg-message); }
   z-index: 1000;
   display: flex;
   flex-direction: column;
-  background: #000;
-  color: #fff;
+  background: var(--call-surface);
+  color: var(--call-fg);
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
-.call-quality { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.25rem; padding: 0.5rem 0.75rem; background: #1b1b1f; color: #fff; font-size: 0.9rem; }
-.call-quality label { display: flex; align-items: center; gap: 0.5rem; }
-.call-quality select { font: inherit; padding: 0.25rem 0.4rem; border-radius: 6px; border: 1px solid #555; background: #2a2a30; color: #fff; }
-.call-quality small { flex-basis: 100%; opacity: 0.7; }
 .call-layout { flex: 1; display: flex; min-height: 0; position: relative; }
 .call-main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .call-chat {
@@ -2897,7 +2907,25 @@ button.session-list__row:active { background: var(--bg-message); }
   border-left: 1px solid var(--border);
 }
 .call-chat__head { display: flex; justify-content: space-between; align-items: center; padding: 0.5rem 0.75rem; font-weight: 600; border-bottom: 1px solid var(--border); }
-.call-chat__close { font: inherit; font-weight: 400; background: none; border: 0; color: var(--accent); cursor: pointer; padding: 0.25rem; }
+.call-chat__close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  margin: -0.5rem -0.5rem -0.5rem 0;
+  border: 0;
+  border-radius: 0.4rem;
+  background: none;
+  color: var(--fg-muted);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.call-chat__close .icon { width: 1.2rem; height: 1.2rem; }
+.call-chat__close:active { box-shadow: inset 0 0 0 100vmax light-dark(rgba(0,0,0,0.14), rgba(255,255,255,0.16)); }
+@media (hover: hover) {
+  .call-chat__close:hover { background: var(--bg-message); color: var(--fg); }
+}
 .call-chat__list { flex: 1; min-height: 0; overflow-y: auto; padding: 0.5rem; display: flex; flex-direction: column; gap: 0.5rem; }
 .call-chat__form { display: flex; gap: 0.5rem; padding: 0.5rem; border-top: 1px solid var(--border); }
 .call-chat__form textarea { flex: 1; min-width: 0; resize: none; font: inherit; padding: 0.4rem 0.6rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--fg); }
@@ -2937,28 +2965,198 @@ button.session-list__row:active { background: var(--bg-message); }
   background: rgba(0, 0, 0, 0.55);
   font-size: 0.85rem;
 }
-.call-status { margin: 0; text-align: center; font-size: 0.9rem; opacity: 0.8; }
+.call-status { margin: 0; padding: 0.25rem 0.75rem 0; text-align: center; font-size: 0.85rem; color: var(--call-fg-muted); }
 .call-status:empty { display: none; }
-.call-controls {
-  display: flex;
-  justify-content: center;
-  gap: 0.75rem;
-  padding: 0.75rem;
-}
+.call-tile video.call-tile__video--screen { object-fit: contain; }
+
+/* Call controls. Three places use them: the bar under the pictures (icon
+   in a circle, caption below), the strip above the pictures (window
+   actions, quiet), and the compact bars of the corner and small window
+   (icon only). The tone classes carry the state, never the colour alone:
+   a switched-off microphone also changes its icon and its label. */
 .call-control {
-  min-height: 2.75rem;
-  padding: 0 1rem;
-  border: none;
-  border-radius: 999px;
-  background: #333;
-  color: #fff;
+  position: relative;
+  border: 0;
+  background: none;
+  color: var(--call-fg);
   font: inherit;
   cursor: pointer;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
-.call-control--off { background: #666; }
-.call-control--leave { background: #d64545; }
-.call-tile video.call-tile__video--screen { object-fit: contain; }
-.call-controls { flex-wrap: wrap; }
+.call-control:focus-visible { outline-color: var(--call-fg); }
+.call-control__icon {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 3rem;
+  height: 3rem;
+  border-radius: 50%;
+  background: var(--call-control);
+  color: var(--call-fg);
+}
+.call-control__icon .icon { width: 1.35rem; height: 1.35rem; }
+.call-control__label { white-space: nowrap; }
+.call-control--muted .call-control__icon { background: var(--call-muted-bg); color: var(--call-muted-fg); }
+.call-control--on .call-control__icon { background: var(--call-on); }
+.call-control--leave .call-control__icon { background: var(--call-leave); }
+/* A colleague waits for an answer: a ring round the chat icon and, in
+   place of its caption, the words. */
+.call-control--attention .call-control__icon {
+  box-shadow: 0 0 0 2px var(--call-surface), 0 0 0 4px var(--call-attention);
+}
+.call-control__label--flag {
+  padding: 0 0.45rem;
+  border-radius: 0.4rem;
+  background: var(--call-attention);
+  font-weight: 600;
+}
+.call-controls .call-control .call-control__label--flag { color: var(--call-attention-fg); }
+.call-control__badge {
+  position: absolute;
+  top: -0.3rem;
+  right: -0.4rem;
+  min-width: 1.3rem;
+  height: 1.3rem;
+  padding: 0 0.3rem;
+  border-radius: 0.65rem;
+  background: var(--call-on);
+  color: var(--call-fg);
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.3rem;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--call-surface);
+}
+/* A filter in the settings could not start: a dot on the settings button. */
+.call-control--warn .call-control__icon::after {
+  content: '';
+  position: absolute;
+  top: 0.15rem;
+  right: 0.15rem;
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 50%;
+  background: var(--call-attention);
+  box-shadow: 0 0 0 2px var(--call-surface);
+}
+.call-control:active .call-control__icon { filter: brightness(1.25); }
+.call-control--muted:active .call-control__icon { filter: brightness(0.85); }
+
+/* The bar under the pictures: three groups, leaving apart from the rest. */
+.call-controls {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 0.5rem 0.75rem;
+  padding: 0.6rem 0.5rem 0.75rem;
+}
+.call-controls__group { display: flex; gap: 0.15rem; }
+.call-controls__group:empty { display: none; }
+.call-controls .call-control {
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 0.3rem;
+  min-width: 3.1rem;
+  padding: 0;
+  border-radius: 0.5rem;
+  font-size: 0.7rem;
+  line-height: 1.25;
+}
+.call-controls .call-control__label { color: var(--call-fg-muted); }
+
+/* Above the pictures: where the call is shown. Quiet buttons, icon only on
+   a phone (the caption appears from the tablet width up). */
+.call-topbar { display: flex; align-items: center; gap: 0.25rem; padding: 0.25rem 0.25rem 0; }
+.call-topbar__spacer { flex: 1; }
+.call-topbar .call-control {
+  gap: 0.4rem;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  padding: 0 0.6rem;
+  border-radius: 0.5rem;
+  font-size: 0.85rem;
+}
+.call-topbar .call-control__icon { width: auto; height: auto; background: none; color: inherit; }
+.call-topbar .call-control__icon .icon { width: 1.25rem; height: 1.25rem; }
+.call-topbar .call-control__label { display: none; }
+.call-topbar .call-control:active { background: var(--call-control); }
+
+/* The settings of the call: a card above the bar, not a strip across it. */
+.call-settings {
+  align-self: center;
+  width: min(26rem, calc(100% - 1rem));
+  margin: 0.5rem 0 0;
+  padding: 0.75rem 1rem 0.6rem;
+  border-radius: 0.75rem;
+  background: var(--call-panel);
+  color: var(--call-fg);
+  font-size: 0.9rem;
+}
+.call-settings__title { margin: 0 0 0.25rem; font-size: 0.95rem; font-weight: 600; }
+.call-settings__field,
+.call-settings__toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 2.75rem;
+}
+.call-settings__field span { flex: 1; }
+.call-settings__field select {
+  font: inherit;
+  font-size: 1rem;
+  min-height: 2.25rem;
+  padding: 0.2rem 0.4rem;
+  border-radius: 0.4rem;
+  border: 1px solid var(--call-panel-border);
+  background: var(--call-control);
+  color: var(--call-fg);
+}
+.call-settings__toggle { cursor: pointer; }
+.call-settings__toggle[hidden] { display: none; }
+.call-settings__toggle input { width: 1.15rem; height: 1.15rem; margin: 0; accent-color: var(--call-on); flex-shrink: 0; }
+.call-settings__toggle:has(input:disabled) { cursor: default; }
+.call-settings__note { margin-left: auto; color: var(--call-fg-muted); font-size: 0.8rem; }
+.call-settings__toggle--failed .call-settings__note { color: var(--call-attention); }
+.call-settings__hint { display: block; margin-top: 0.25rem; color: var(--call-fg-muted); font-size: 0.8rem; line-height: 1.4; }
+.call-settings :focus-visible { outline-color: var(--call-fg); }
+
+@media (hover: hover) {
+  .call-control:hover .call-control__icon { filter: brightness(1.2); }
+  .call-control--muted:hover .call-control__icon { filter: brightness(0.92); }
+  .call-topbar .call-control:hover { background: var(--call-control); }
+  .call-mini__bar .call-control:hover { filter: brightness(1.2); }
+  .call-controls .call-control--leave:hover { filter: brightness(1.15); }
+}
+
+@media (min-width: 721px) {
+  .call-controls { gap: 0.5rem 1.5rem; padding: 0.75rem 1rem 1rem; }
+  .call-controls__group { gap: 0.4rem; }
+  .call-controls .call-control { min-width: 4.25rem; font-size: 0.75rem; }
+  /* From the tablet width up there is room to say it in the button: one
+     red pill with icon and word, unlike any other control in the bar. */
+  .call-controls .call-control--leave {
+    flex-direction: row;
+    gap: 0.4rem;
+    min-height: 3rem;
+    padding: 0 1.1rem 0 0.9rem;
+    border-radius: 1.5rem;
+    background: var(--call-leave);
+    font-size: 0.9rem;
+    font-weight: 600;
+  }
+  .call-controls .call-control--leave .call-control__icon { width: auto; height: auto; background: none; }
+  .call-controls .call-control--leave .call-control__label { color: var(--call-fg); }
+  .call-controls .call-control--leave:active { filter: brightness(1.25); }
+  .call-topbar { padding: 0.5rem 0.5rem 0; }
+  .call-topbar .call-control__label { display: inline; }
+}
 
 /* Artifacts of the team room: a card in the conversation, a reader on top. */
 .artifact-card {
@@ -3167,8 +3365,18 @@ button.session-list__row:active { background: var(--bg-message); }
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
 }
 .call-overlay--mini .call-tile { aspect-ratio: 4 / 3; border-radius: 0; }
-.call-mini__bar { display: flex; gap: 4px; padding: 4px; background: #000; }
-.call-mini__bar .call-control { flex: 1; min-height: 2.25rem; padding: 0 0.4rem; font-size: 0.8rem; }
+.call-mini__bar { display: flex; gap: 4px; padding: 4px; background: var(--call-surface); }
+/* Icon only here: four captioned buttons do not fit a 280px corner window. */
+.call-mini__bar .call-control {
+  flex: 1;
+  min-height: 2.75rem;
+  border-radius: 0.5rem;
+  background: var(--call-control);
+}
+.call-mini__bar .call-control__icon { width: auto; height: auto; padding: 0; background: none; color: inherit; }
+.call-mini__bar .call-control__icon .icon { width: 1.2rem; height: 1.2rem; }
+.call-mini__bar .call-control--muted { background: var(--call-muted-bg); color: var(--call-muted-fg); }
+.call-mini__bar .call-control--leave { background: var(--call-leave); }
 /* Compact call (corner and own window): the main picture with everyone
    else small on top of it, bottom right. */
 .call-mini__stage { position: relative; min-height: 0; }
@@ -3198,8 +3406,8 @@ body.call-pip {
   height: 100vh;
   display: flex;
   flex-direction: column;
-  background: #000;
-  color: #fff;
+  background: var(--call-surface);
+  color: var(--call-fg);
   overflow: hidden;
 }
 .call-pip .call-mini__stage { flex: 1; display: flex; }
