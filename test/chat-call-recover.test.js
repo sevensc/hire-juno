@@ -91,3 +91,38 @@ test('a tab that has to wait for the other side\'s offer asks for a new one', as
   await new Promise((r) => setImmediate(r));
   assert.equal(sent.filter((s) => s.kind === 'offer').length, 0); // still waiting for him
 });
+
+test('a tab that waits for an offer which never comes asks for one, three times, then stops', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  FakePeer.all = [];
+  const { call, sent } = await inCall([track('audio')]);
+  const other = 'zzzzzzzz'; // bob's key is above ours: bob offers
+  call.onSignal('bob', { kind: 'here', tab: other });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(FakePeer.all.length, 0);
+  for (let i = 1; i <= 3; i++) {
+    t.mock.timers.tick(8500);
+    assert.equal(sent.filter((s) => s.kind === 'redo').length, i);
+  }
+  t.mock.timers.tick(8500);
+  assert.equal(sent.filter((s) => s.kind === 'redo').length, 3, 'gives up after three');
+});
+
+test('a request for a new connection from a tab we have not heard of is answered', async () => {
+  FakePeer.all = [];
+  const { call, sent } = await inCall([track('audio')]);
+  const below = 'aaaaaaaa'; // our key is above: we offer
+  call.onSignal('abe', { kind: 'redo', tab: below, toTab: call.tab });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(sent.filter((s) => s.kind === 'offer').length, 1);
+});
+
+test('leaving stops the waiting for offers', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { call, sent } = await inCall([track('audio')]);
+  call.onSignal('bob', { kind: 'here', tab: 'zzzzzzzz' });
+  await new Promise((r) => setImmediate(r));
+  call.leave();
+  t.mock.timers.tick(30000);
+  assert.equal(sent.filter((s) => s.kind === 'redo').length, 0);
+});
