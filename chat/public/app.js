@@ -6080,6 +6080,7 @@
     let noiseFailed = false;
     let micBusy = false;
     const attempts = /* @__PURE__ */ new Map();
+    const waitingFor = /* @__PURE__ */ new Map();
     let screen = null;
     const sharingPeers = /* @__PURE__ */ new Set();
     const transcribing = /* @__PURE__ */ new Map();
@@ -6181,6 +6182,20 @@
       if (myKey() > k3) meet(member, peerTab);
       else send(member, { kind: "redo", toTab: peerTab });
     }
+    function waitForOffer(member, peerTab) {
+      const k3 = key(member, peerTab);
+      clearTimeout(waitingFor.get(k3));
+      waitingFor.set(k3, setTimeout(() => {
+        waitingFor.delete(k3);
+        if (!joined || !others.has(k3) || peers.has(k3)) return;
+        const n3 = (attempts.get(k3) || 0) + 1;
+        attempts.set(k3, n3);
+        if (n3 > 3) return;
+        console.warn(`call: no offer from ${k3}, asking for one (${n3}/3)`);
+        send(member, { kind: "redo", toTab: peerTab });
+        waitForOffer(member, peerTab);
+      }, 8e3));
+    }
     function dropPeer(k3) {
       const peer = peers.get(k3);
       if (!peer) return;
@@ -6214,6 +6229,7 @@
       if (old && ["failed", "closed", "disconnected"].includes(old.pc.connectionState)) dropPeer(key(member, peerTab));
       if (peers.has(key(member, peerTab))) return;
       if (myKey() > key(member, peerTab)) offerTo(member, peerTab).catch(() => dropPeer(key(member, peerTab)));
+      else waitForOffer(member, peerTab);
     }
     async function handle(from, data) {
       if (!data || typeof data.tab !== "string") return;
@@ -6237,7 +6253,8 @@
           changed();
           return;
         case "redo":
-          if (joined && others.has(k3)) {
+          if (joined) {
+            others.set(k3, { member: from, seen: Date.now() });
             dropPeer(k3);
             meet(from, data.tab);
           }
@@ -6259,11 +6276,16 @@
           return;
         case "leave":
           others.delete(k3);
+          clearTimeout(waitingFor.get(k3));
+          waitingFor.delete(k3);
           dropPeer(k3);
           changed();
           return;
         case "offer": {
           if (!joined) return;
+          dropPeer(k3);
+          clearTimeout(waitingFor.get(k3));
+          waitingFor.delete(k3);
           const peer = peerFor(from, data.tab);
           await peer.pc.setRemoteDescription(data.sdp);
           const extra = peer.pc.getTransceivers().find((t4) => t4.receiver.track.kind === "video" && t4.sender !== peer.camSender);
@@ -6387,6 +6409,8 @@
           screen = null;
         }
         send("*", { kind: "leave" });
+        for (const timer of waitingFor.values()) clearTimeout(timer);
+        waitingFor.clear();
         for (const k3 of [...peers.keys()]) dropPeer(k3);
         for (const track of local?.getTracks() || []) track.stop();
         rawCam?.stop();
