@@ -7137,7 +7137,9 @@
   }
   var BASE_TITLE = document.title;
   function refreshUnreadTitle() {
-    document.title = unreadConversations.size > 0 ? `(${unreadConversations.size}) ${BASE_TITLE}` : BASE_TITLE;
+    const addressed = unreadMentionCount();
+    const mark = addressed ? `(@${addressed}) ` : unreadConversations.size > 0 ? `(${unreadConversations.size}) ` : "";
+    document.title = `${mark}${BASE_TITLE}`;
   }
   var channelsById = /* @__PURE__ */ new Map();
   var limitWarnings = /* @__PURE__ */ new Map();
@@ -9444,9 +9446,48 @@
       }
       return;
     }
+    if (update.type === "room_receipt") {
+      const room = roomChannelOf()?.room;
+      if (room) {
+        const known = (room.receipts ||= []).find((r3) => r3.reader.id === update.reader.id);
+        if (known) Object.assign(known, { upTo: Math.max(known.upTo, update.upTo), at: update.at });
+        else room.receipts.push({ reader: update.reader, upTo: update.upTo, at: update.at });
+        if (activeChannelId === roomChannelOf().id) renderChannelMessages();
+        refreshCallChat();
+      }
+      return;
+    }
+    if (update.type === "room_cursor") {
+      roomReadSent = Math.max(roomReadSent, update.upTo);
+      return;
+    }
+    if (update.type === "room_unread") {
+      const room = roomChannelOf()?.room;
+      if (room) {
+        room.unreadMentions = update.unreadMentions;
+        room.firstUnreadMention = update.firstUnreadMention;
+        renderSidebar();
+        refreshUnreadTitle();
+        updateUnreadMentionBar();
+        if (call.state().joined) renderCall(call.state());
+      }
+      return;
+    }
     if (update.type === "room_state") {
       for (const channel of channelsById.values()) {
-        if (channel.room) channel.room = { connected: update.connected, members: update.members || channel.room.members, you: update.you || channel.room.you };
+        if (!channel.room) continue;
+        channel.room = {
+          ...channel.room,
+          connected: update.connected,
+          members: update.members || channel.room.members,
+          you: update.you || channel.room.you,
+          ...update.synced ? { receipts: update.receipts || [], unreadMentions: update.unreadMentions || 0, firstUnreadMention: update.firstUnreadMention ?? null } : {}
+        };
+      }
+      if (update.synced) {
+        roomReadSent = update.readUpTo || 0;
+        renderSidebar();
+        refreshUnreadTitle();
       }
       if (activeChannelId && channelsById.get(activeChannelId)?.room) {
         renderPaneHeader();
@@ -10124,6 +10165,77 @@
     return [...othersTypingNames(), ...colleagues];
   }
   var typingLine = (names) => names.length ? `${names.join(", ")} ${names.length > 1 ? "are" : "is"} typing\u2026` : "";
+  var roomChannelOf = () => [...channelsById.values()].find((c3) => c3.room) || null;
+  var roomReadSent = 0;
+  var roomReadTimer = null;
+  function newestSeenIn(container) {
+    if (!container?.isConnected) return 0;
+    const box = container.getBoundingClientRect();
+    if (!box.height) return 0;
+    let newest = 0;
+    for (const el of container.querySelectorAll("[data-read-id]")) {
+      const r3 = el.getBoundingClientRect();
+      if (r3.top < box.bottom - 8 && r3.bottom > box.top + 8) newest = Math.max(newest, Number(el.dataset.readId) || 0);
+    }
+    return newest;
+  }
+  function roomSeenUpTo() {
+    const channel = roomChannelOf();
+    if (!channel) return 0;
+    const shown = (container) => container?.isConnected && container.ownerDocument.visibilityState === "visible" && container.ownerDocument.hasFocus();
+    const { joined } = call.state();
+    let seen = 0;
+    const paneVisible = activeChannelId === channel.id && (!joined || callMinimized || callPopWindow);
+    if (paneVisible && shown(messagesEl)) seen = newestSeenIn(messagesEl);
+    if (joined && callChatOpen && shown(callChatEl?.list)) seen = Math.max(seen, newestSeenIn(callChatEl.list));
+    return seen;
+  }
+  function scheduleRoomRead() {
+    if (roomReadTimer) return;
+    roomReadTimer = setTimeout(() => {
+      roomReadTimer = null;
+      const upTo = roomSeenUpTo();
+      if (upTo > roomReadSent && socket.readyState === WebSocket.OPEN) {
+        roomReadSent = upTo;
+        socket.send(JSON.stringify({ type: "room_read", upTo }));
+      }
+    }, 400);
+  }
+  window.addEventListener("focus", scheduleRoomRead);
+  document.addEventListener("visibilitychange", scheduleRoomRead);
+  function receiptLine(item) {
+    const room = roomChannelOf()?.room;
+    if (!room?.you || item.senderId !== "you" || item.roomId == null) return null;
+    const others = (room.members || []).filter((m4) => m4.id !== room.you.id);
+    const readers = (room.receipts || []).filter((r3) => r3.upTo >= item.roomId).map((r3) => r3.reader.name);
+    const parts = [];
+    if (others.length && readers.length === others.length) parts.push("Read by everyone");
+    else if (readers.length) parts.push(`Read by ${readers.join(", ")}`);
+    const handles = new Set([...String(item.text || "").matchAll(/@([a-z][a-z0-9_-]*)/gi)].map((m4) => m4[1].toLowerCase()));
+    const waiting = others.filter((m4) => handles.has(personHandle(m4.name)) && !readers.includes(m4.name)).map((m4) => m4.name);
+    if (waiting.length) parts.push(`Not read yet: ${waiting.join(", ")}`);
+    return parts.length ? parts.join(" \xB7 ") : null;
+  }
+  var unreadMentionCount = () => roomChannelOf()?.room?.unreadMentions || 0;
+  var unreadMentionBarEl = document.getElementById("unread-mention");
+  function updateUnreadMentionBar() {
+    const room = roomChannelOf();
+    const count = unreadMentionCount();
+    const here = Boolean(room) && activeChannelId === room.id;
+    const first = here && count ? messagesEl.querySelector(`.message[data-room-id="${Number(room.room.firstUnreadMention)}"]`) : null;
+    const box = messagesEl.getBoundingClientRect();
+    const inView = first ? first.getBoundingClientRect().top < box.bottom - 8 : false;
+    unreadMentionBarEl.hidden = !(here && count && !inView);
+    unreadMentionBarEl.textContent = count === 1 ? "Addressed to you, not read yet" : `${count} addressed to you, not read yet`;
+  }
+  unreadMentionBarEl.addEventListener("click", () => {
+    const id = roomChannelOf()?.room?.firstUnreadMention;
+    if (id != null) jumpToRoomMessage(id);
+  });
+  messagesEl.addEventListener("scroll", () => {
+    scheduleRoomRead();
+    updateUnreadMentionBar();
+  }, { passive: true });
   var CALL_ICON_PATHS = {
     mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><line x1="12" y1="18" x2="12" y2="21"/>',
     micOff: '<path d="M15 9.3V6a3 3 0 0 0-5.7-1.3"/><path d="M9 9v2a3 3 0 0 0 4.6 2.5"/><path d="M19 11a7 7 0 0 1-1.1 3.8"/><path d="M5 11a7 7 0 0 0 10.8 5.9"/><line x1="12" y1="18" x2="12" y2="21"/><line x1="3" y1="3" x2="21" y2="21"/>',
@@ -10294,6 +10406,7 @@
       panel.stick = true;
       list2.addEventListener("scroll", () => {
         panel.stick = list2.scrollHeight - list2.scrollTop - list2.clientHeight < 80;
+        scheduleRoomRead();
       });
       const form2 = document.createElement("form");
       form2.className = "call-chat__form";
@@ -10344,6 +10457,7 @@
           onToggleTrailEntry=${() => {
         }}
           roomYouId=${youId}
+          receipt=${receiptLine(item)}
         />`;
       })}
       ${liveReplies.map(({ colleagueId, text: text2 }) => m2`<${StreamingRow}
@@ -10364,6 +10478,7 @@
       callChatEl.list
     );
     if (callChatEl.stick) callChatEl.list.scrollTop = callChatEl.list.scrollHeight;
+    scheduleRoomRead();
     return callChatEl;
   }
   function callChatWaitsForYou() {
@@ -10558,10 +10673,11 @@
     let chatControl = null;
     if (callChatId()) {
       const waits = callChatWaitsForYou();
+      const addressed = unreadMentionCount() > 0;
       chatControl = callControl({
         key: "chat",
         icon: "chat",
-        label: callChatOpen ? "Hide chat" : `Chat${callChatUnread ? ` (${callChatUnread} new)` : ""}${waits ? ", needs you" : ""}`,
+        label: callChatOpen ? "Hide chat" : `Chat${callChatUnread ? ` (${callChatUnread} new)` : ""}${addressed ? ", a message is addressed to you" : ""}${waits ? ", needs you" : ""}`,
         caption: "Chat",
         tone: [callChatOpen ? "on" : "", waits ? "attention" : ""].join(" "),
         onClick: () => {
@@ -10577,9 +10693,9 @@
         count.textContent = callChatUnread > 99 ? "99+" : String(callChatUnread);
         iconBox.appendChild(count);
       }
-      if (waits && !callChatOpen) {
+      if ((waits || addressed) && !callChatOpen) {
         const caption = chatControl.querySelector(".call-control__label");
-        caption.textContent = "needs you";
+        caption.textContent = waits ? "needs you" : "@ you";
         caption.classList.add("call-control__label--flag");
       }
     }
@@ -11506,7 +11622,7 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
     ${menu ? m2`<${GithubCardMenu} key=${menu} gref=${gref} preview=${preview} menu=${menu} onDone=${() => setMenu(null)} />` : null}
   </div>`;
   }
-  function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, onToggleTrailEntry, onWithdraw, variant = null, onReply = null, onReact = null, accent = null, onEmoji = null, roomYouId = null }) {
+  function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, onToggleTrailEntry, onWithdraw, variant = null, onReply = null, onReact = null, accent = null, onEmoji = null, roomYouId = null, receipt = null }) {
     const isToolUse = item.toolInput !== void 0;
     const time = formatMessageTime(item.createdAt);
     const reactions = item.reactions || [];
@@ -11517,7 +11633,7 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
     return m2`
     <${S}>
       ${item.trail?.length ? m2`<${TrailBox} trail=${item.trail} onToggleEntry=${onToggleTrailEntry} />` : null}
-      <div class="message message--${role}${variant ? ` message--${variant}` : ""}${item.pending ? " message--pending" : ""}${onEmoji ? " message--room" : ""}${pickerKey ? " message--pickable" : ""}" style=${accent ? `--person: ${accent}` : null} data-room-id=${onEmoji ? item.roomId : null} data-picker-key=${pickerKey}>
+      <div class="message message--${role}${variant ? ` message--${variant}` : ""}${item.pending ? " message--pending" : ""}${onEmoji ? " message--room" : ""}${pickerKey ? " message--pickable" : ""}" style=${accent ? `--person: ${accent}` : null} data-room-id=${onEmoji ? item.roomId : null} data-read-id=${item.roomId ?? null} data-picker-key=${pickerKey}>
         ${avatarColleague ? m2`<${Avatar} colleague=${avatarColleague} />` : null}
         ${isToolUse ? m2`
               <span class="tool-use-line" onClick=${onToggle}>${toolText}</span>
@@ -11578,6 +11694,7 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
                   ${item.text && !item.artifact ? m2`<button type="button" class="copy-button" aria-label="Copy message as Markdown" onClick=${(event) => copyWithFeedback(item.text, event.currentTarget)}>Copy</button>` : null}
                   ${item.pending ? m2`<time class="message__time">${item.kind === "queue" ? "Queued, answered after this turn" : "Waiting, not read yet"}</time>
                         ${item.canCancel && item.clientId ? m2`<button type="button" class="withdraw-button" disabled=${Boolean(item.withdrawing)} aria-label="Withdraw this message, it has not been read yet" onClick=${onWithdraw}>Withdraw</button>` : null}` : time ? m2`<time class="message__time">${time}</time>` : null}
+                  ${receipt ? m2`<span class="message__receipt">${receipt}</span>` : null}
                 </span>
               </span>
             `}
@@ -11825,6 +11942,7 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
       onReply=${!isSystem && !item.artifact ? () => replyToChannelItem(item) : null}
       onReact=${isRoom && isAgentItem(item) && colleaguesById.has(item.senderId) ? (key) => sendReaction(key, item.senderId, sender?.name || "", item.text, item.roomId) : null}
       roomYouId=${isRoom ? channelsById.get(activeChannelId)?.room?.you?.id || null : null}
+      receipt=${isRoom ? receiptLine(item) : null}
       onEmoji=${isRoom && item.roomId != null && !item.pending ? (emoji) => toggleRoomReaction(item.roomId, emoji) : null}
     />`;
     };
@@ -11871,6 +11989,10 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
     followThinkingTail();
     if (stickToBottom) scrollMessagesToBottom();
     else updateScrollToBottomButton();
+    if (isRoom) {
+      scheduleRoomRead();
+      updateUnreadMentionBar();
+    } else unreadMentionBarEl.hidden = true;
   }
   async function selectChannel(channel) {
     saveDraft();
@@ -12282,7 +12404,14 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
       const typingNames = [...channelTyping.entries()].filter(([, chId]) => chId === channel.id).map(([cId]) => colleaguesById.get(cId)?.name || cId);
       text2.innerHTML = `<span class="colleague__name">#${channel.name}</span>` + (typingNames.length ? `<span class="colleague__role colleague__role--typing">${typingNames.join(", ")} typing\u2026</span>` : `<span class="colleague__role">${memberNames}</span>`);
       button.appendChild(text2);
-      appendUnreadBadge(button, UNREAD_CHANNEL_PREFIX + channel.id);
+      const addressed = channel.room?.unreadMentions || 0;
+      if (addressed) {
+        const badge = document.createElement("span");
+        badge.className = "unread-badge unread-badge--mention";
+        badge.textContent = `@${addressed}`;
+        badge.title = addressed === 1 ? "Addressed to you, not read yet" : `${addressed} addressed to you, not read yet`;
+        button.appendChild(badge);
+      } else appendUnreadBadge(button, UNREAD_CHANNEL_PREFIX + channel.id);
       appendDraftBadge(button, channelConvKey(channel.id));
       button.addEventListener("click", () => selectChannel(channel));
       sidebarEl.appendChild(button);

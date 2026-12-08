@@ -283,7 +283,9 @@ function saveDraft() {
 // would silently reset it back to the stale placeholder.
 let BASE_TITLE = document.title;
 function refreshUnreadTitle() {
-  document.title = unreadConversations.size > 0 ? `(${unreadConversations.size}) ${BASE_TITLE}` : BASE_TITLE;
+  const addressed = unreadMentionCount();
+  const mark = addressed ? `(@${addressed}) ` : unreadConversations.size > 0 ? `(${unreadConversations.size}) ` : '';
+  document.title = `${mark}${BASE_TITLE}`;
 }
 const channelsById = new Map(); // channelId -> {id, name, memberIds}
 // A quiet 'Usage at 90 %' in the pane header, per conversation key; gone one
@@ -3407,9 +3409,51 @@ const handleSocketMessage = (event) => {
     return;
   }
 
+  if (update.type === 'room_receipt') {
+    const room = roomChannelOf()?.room;
+    if (room) {
+      const known = (room.receipts ||= []).find((r) => r.reader.id === update.reader.id);
+      if (known) Object.assign(known, { upTo: Math.max(known.upTo, update.upTo), at: update.at });
+      else room.receipts.push({ reader: update.reader, upTo: update.upTo, at: update.at });
+      if (activeChannelId === roomChannelOf().id) renderChannelMessages();
+      refreshCallChat();
+    }
+    return;
+  }
+
+  if (update.type === 'room_cursor') {
+    roomReadSent = Math.max(roomReadSent, update.upTo);
+    return;
+  }
+
+  if (update.type === 'room_unread') {
+    const room = roomChannelOf()?.room;
+    if (room) {
+      room.unreadMentions = update.unreadMentions;
+      room.firstUnreadMention = update.firstUnreadMention;
+      renderSidebar();
+      refreshUnreadTitle();
+      updateUnreadMentionBar();
+      if (call.state().joined) renderCall(call.state());
+    }
+    return;
+  }
+
   if (update.type === 'room_state') {
     for (const channel of channelsById.values()) {
-      if (channel.room) channel.room = { connected: update.connected, members: update.members || channel.room.members, you: update.you || channel.room.you };
+      if (!channel.room) continue;
+      channel.room = {
+        ...channel.room,
+        connected: update.connected,
+        members: update.members || channel.room.members,
+        you: update.you || channel.room.you,
+        ...(update.synced ? { receipts: update.receipts || [], unreadMentions: update.unreadMentions || 0, firstUnreadMention: update.firstUnreadMention ?? null } : {}),
+      };
+    }
+    if (update.synced) {
+      roomReadSent = update.readUpTo || 0;
+      renderSidebar();
+      refreshUnreadTitle();
     }
     if (activeChannelId && channelsById.get(activeChannelId)?.room) {
       renderPaneHeader();
@@ -4310,6 +4354,92 @@ function roomTypingNames(channelId) {
 
 const typingLine = (names) => (names.length ? `${names.join(', ')} ${names.length > 1 ? 'are' : 'is'} typing…` : '');
 
+// --- Reading in the team room -----------------------------------------
+// The room keeps how far each person has read (a cursor). This tab says how
+// far *it* has had messages in view, only while it is shown and in the
+// foreground; the answer is who read this person's own messages, and how many
+// messages addressed to them are still unread.
+const roomChannelOf = () => [...channelsById.values()].find((c) => c.room) || null;
+let roomReadSent = 0;
+let roomReadTimer = null;
+
+// The newest room message that has (partly) been in view in `container`.
+function newestSeenIn(container) {
+  if (!container?.isConnected) return 0;
+  const box = container.getBoundingClientRect();
+  if (!box.height) return 0;
+  let newest = 0;
+  for (const el of container.querySelectorAll('[data-read-id]')) {
+    const r = el.getBoundingClientRect();
+    if (r.top < box.bottom - 8 && r.bottom > box.top + 8) newest = Math.max(newest, Number(el.dataset.readId) || 0);
+  }
+  return newest;
+}
+
+function roomSeenUpTo() {
+  const channel = roomChannelOf();
+  if (!channel) return 0;
+  const shown = (container) => container?.isConnected && container.ownerDocument.visibilityState === 'visible' && container.ownerDocument.hasFocus();
+  const { joined } = call.state();
+  let seen = 0;
+  // The room's own list is hidden behind a call shown full screen.
+  const paneVisible = activeChannelId === channel.id && (!joined || callMinimized || callPopWindow);
+  if (paneVisible && shown(messagesEl)) seen = newestSeenIn(messagesEl);
+  if (joined && callChatOpen && shown(callChatEl?.list)) seen = Math.max(seen, newestSeenIn(callChatEl.list));
+  return seen;
+}
+
+function scheduleRoomRead() {
+  if (roomReadTimer) return;
+  roomReadTimer = setTimeout(() => {
+    roomReadTimer = null;
+    const upTo = roomSeenUpTo();
+    if (upTo > roomReadSent && socket.readyState === WebSocket.OPEN) {
+      roomReadSent = upTo;
+      socket.send(JSON.stringify({ type: 'room_read', upTo }));
+    }
+  }, 400);
+}
+window.addEventListener('focus', scheduleRoomRead);
+document.addEventListener('visibilitychange', scheduleRoomRead);
+
+// Under a message this person wrote: who has read it, and whom it addressed
+// who has not yet. Only the writer sees this.
+function receiptLine(item) {
+  const room = roomChannelOf()?.room;
+  if (!room?.you || item.senderId !== 'you' || item.roomId == null) return null;
+  const others = (room.members || []).filter((m) => m.id !== room.you.id);
+  const readers = (room.receipts || []).filter((r) => r.upTo >= item.roomId).map((r) => r.reader.name);
+  const parts = [];
+  if (others.length && readers.length === others.length) parts.push('Read by everyone');
+  else if (readers.length) parts.push(`Read by ${readers.join(', ')}`);
+  const handles = new Set([...String(item.text || '').matchAll(/@([a-z][a-z0-9_-]*)/gi)].map((m) => m[1].toLowerCase()));
+  const waiting = others.filter((m) => handles.has(personHandle(m.name)) && !readers.includes(m.name)).map((m) => m.name);
+  if (waiting.length) parts.push(`Not read yet: ${waiting.join(', ')}`);
+  return parts.length ? parts.join(' · ') : null;
+}
+
+// Messages addressed to this person that they have not read: a count on the
+// room in the sidebar and in the page title, a button in the room to jump to
+// the first one, a mark on the call's chat button.
+const unreadMentionCount = () => roomChannelOf()?.room?.unreadMentions || 0;
+const unreadMentionBarEl = document.getElementById('unread-mention');
+function updateUnreadMentionBar() {
+  const room = roomChannelOf();
+  const count = unreadMentionCount();
+  const here = Boolean(room) && activeChannelId === room.id;
+  const first = here && count ? messagesEl.querySelector(`.message[data-room-id="${Number(room.room.firstUnreadMention)}"]`) : null;
+  const box = messagesEl.getBoundingClientRect();
+  const inView = first ? first.getBoundingClientRect().top < box.bottom - 8 : false;
+  unreadMentionBarEl.hidden = !(here && count && !inView);
+  unreadMentionBarEl.textContent = count === 1 ? 'Addressed to you, not read yet' : `${count} addressed to you, not read yet`;
+}
+unreadMentionBarEl.addEventListener('click', () => {
+  const id = roomChannelOf()?.room?.firstUnreadMention;
+  if (id != null) jumpToRoomMessage(id);
+});
+messagesEl.addEventListener('scroll', () => { scheduleRoomRead(); updateUnreadMentionBar(); }, { passive: true });
+
 // Icons of the call controls: stroked paths on a 24×24 grid like every
 // other icon of the app (see DESIGN.md, "Assets").
 const CALL_ICON_PATHS = {
@@ -4501,7 +4631,7 @@ function callChatPanel() {
     const list = document.createElement('div');
     list.className = 'call-chat__list';
     panel.stick = true;
-    list.addEventListener('scroll', () => { panel.stick = list.scrollHeight - list.scrollTop - list.clientHeight < 80; });
+    list.addEventListener('scroll', () => { panel.stick = list.scrollHeight - list.scrollTop - list.clientHeight < 80; scheduleRoomRead(); });
     const form = document.createElement('form');
     form.className = 'call-chat__form';
     const ta = document.createElement('textarea');
@@ -4554,6 +4684,7 @@ function callChatPanel() {
           onToggle=${() => {}}
           onToggleTrailEntry=${() => {}}
           roomYouId=${youId}
+          receipt=${receiptLine(item)}
         />`;
       })}
       ${liveReplies.map(({ colleagueId, text }) => html`<${StreamingRow}
@@ -4574,6 +4705,7 @@ function callChatPanel() {
     callChatEl.list,
   );
   if (callChatEl.stick) callChatEl.list.scrollTop = callChatEl.list.scrollHeight;
+  scheduleRoomRead();
   return callChatEl;
 }
 
@@ -4790,12 +4922,13 @@ function renderCall(state) {
   let chatControl = null;
   if (callChatId()) {
     const waits = callChatWaitsForYou();
+    const addressed = unreadMentionCount() > 0;
     chatControl = callControl({
       key: 'chat',
       icon: 'chat',
       label: callChatOpen
         ? 'Hide chat'
-        : `Chat${callChatUnread ? ` (${callChatUnread} new)` : ''}${waits ? ', needs you' : ''}`,
+        : `Chat${callChatUnread ? ` (${callChatUnread} new)` : ''}${addressed ? ', a message is addressed to you' : ''}${waits ? ', needs you' : ''}`,
       caption: 'Chat',
       tone: [callChatOpen ? 'on' : '', waits ? 'attention' : ''].join(' '),
       onClick: () => {
@@ -4813,9 +4946,9 @@ function renderCall(state) {
     }
     // A colleague waits for an answer: said in words on the button itself,
     // in place of its caption, also while the panel is closed.
-    if (waits && !callChatOpen) {
+    if ((waits || addressed) && !callChatOpen) {
       const caption = chatControl.querySelector('.call-control__label');
-      caption.textContent = 'needs you';
+      caption.textContent = waits ? 'needs you' : '@ you';
       caption.classList.add('call-control__label--flag');
     }
   }
@@ -5908,7 +6041,7 @@ function GithubCard({ gref }) {
   </div>`;
 }
 
-function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, onToggleTrailEntry, onWithdraw, variant = null, onReply = null, onReact = null, accent = null, onEmoji = null, roomYouId = null }) {
+function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, onToggleTrailEntry, onWithdraw, variant = null, onReply = null, onReact = null, accent = null, onEmoji = null, roomYouId = null, receipt = null }) {
   const isToolUse = item.toolInput !== undefined;
   const time = formatMessageTime(item.createdAt);
   const reactions = item.reactions || [];
@@ -5921,7 +6054,7 @@ function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, 
   return html`
     <${Fragment}>
       ${item.trail?.length ? html`<${TrailBox} trail=${item.trail} onToggleEntry=${onToggleTrailEntry} />` : null}
-      <div class="message message--${role}${variant ? ` message--${variant}` : ''}${item.pending ? ' message--pending' : ''}${onEmoji ? ' message--room' : ''}${pickerKey ? ' message--pickable' : ''}" style=${accent ? `--person: ${accent}` : null} data-room-id=${onEmoji ? item.roomId : null} data-picker-key=${pickerKey}>
+      <div class="message message--${role}${variant ? ` message--${variant}` : ''}${item.pending ? ' message--pending' : ''}${onEmoji ? ' message--room' : ''}${pickerKey ? ' message--pickable' : ''}" style=${accent ? `--person: ${accent}` : null} data-room-id=${onEmoji ? item.roomId : null} data-read-id=${item.roomId ?? null} data-picker-key=${pickerKey}>
         ${avatarColleague ? html`<${Avatar} colleague=${avatarColleague} />` : null}
         ${isToolUse
           ? html`
@@ -5999,6 +6132,7 @@ function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, 
                           ? html`<button type="button" class="withdraw-button" disabled=${Boolean(item.withdrawing)} aria-label="Withdraw this message, it has not been read yet" onClick=${onWithdraw}>Withdraw</button>`
                           : null}`
                     : time ? html`<time class="message__time">${time}</time>` : null}
+                  ${receipt ? html`<span class="message__receipt">${receipt}</span>` : null}
                 </span>
               </span>
             `}
@@ -6349,6 +6483,7 @@ function renderChannelMessages({ forceScrollToBottom = false } = {}) {
         ? (key) => sendReaction(key, item.senderId, sender?.name || '', item.text, item.roomId)
         : null}
       roomYouId=${isRoom ? channelsById.get(activeChannelId)?.room?.you?.id || null : null}
+      receipt=${isRoom ? receiptLine(item) : null}
       onEmoji=${isRoom && item.roomId != null && !item.pending ? (emoji) => toggleRoomReaction(item.roomId, emoji) : null}
     />`;
   };
@@ -6403,6 +6538,10 @@ function renderChannelMessages({ forceScrollToBottom = false } = {}) {
   followThinkingTail();
   if (stickToBottom) scrollMessagesToBottom();
   else updateScrollToBottomButton();
+  if (isRoom) {
+    scheduleRoomRead();
+    updateUnreadMentionBar();
+  } else unreadMentionBarEl.hidden = true;
 }
 
 async function selectChannel(channel) {
@@ -7018,7 +7157,15 @@ function renderChannelsSection() {
         ? `<span class="colleague__role colleague__role--typing">${typingNames.join(', ')} typing…</span>`
         : `<span class="colleague__role">${memberNames}</span>`);
     button.appendChild(text);
-    appendUnreadBadge(button, UNREAD_CHANNEL_PREFIX + channel.id);
+    const addressed = channel.room?.unreadMentions || 0;
+    if (addressed) {
+      // Something addressed to this person that they have not read: a count, not just a dot.
+      const badge = document.createElement('span');
+      badge.className = 'unread-badge unread-badge--mention';
+      badge.textContent = `@${addressed}`;
+      badge.title = addressed === 1 ? 'Addressed to you, not read yet' : `${addressed} addressed to you, not read yet`;
+      button.appendChild(badge);
+    } else appendUnreadBadge(button, UNREAD_CHANNEL_PREFIX + channel.id);
     appendDraftBadge(button, channelConvKey(channel.id));
     button.addEventListener('click', () => selectChannel(channel));
     sidebarEl.appendChild(button);
