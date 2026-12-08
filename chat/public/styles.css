@@ -1395,6 +1395,20 @@ button.workforce-row__pick:disabled { cursor: default; opacity: 0.55; }
   margin-left: auto;
 }
 .colleague--active .unread-badge { background: #fff; }
+/* A message addressed to this person is unread: a count, not a dot. */
+.unread-badge--mention {
+  width: auto;
+  height: auto;
+  min-width: 1.2rem;
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.2;
+  text-align: center;
+  color: #fff;
+}
+.colleague--active .unread-badge--mention { background: #fff; color: var(--accent); }
 /* On the workforce switcher: a message waits in another workforce. Sits
    right after the chevron instead of at the row's edge. */
 #workforce-waiting-badge { margin-left: 0.1rem; }
@@ -1882,6 +1896,15 @@ button.workforce-row__pick:disabled { cursor: default; opacity: 0.55; }
 /* Reply, reactions, copy, time: each stays one piece when they wrap. */
 .message__footer > * { white-space: nowrap; flex-shrink: 0; }
 .message__footer .message__time { margin-top: 0; margin-left: auto; }
+/* Under the writer's own message in the team room: who has read it. */
+.message__receipt {
+  flex-basis: 100%;
+  white-space: normal;
+  margin-top: 0.15rem;
+  font-size: 0.68rem;
+  color: var(--fg-muted);
+  text-align: right;
+}
 .message__time {
   display: block;
   margin-top: 0.2rem;
@@ -2210,6 +2233,25 @@ button.workforce-row__pick:disabled { cursor: default; opacity: 0.55; }
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
 }
 #scroll-to-bottom:not([hidden]) { display: flex; }
+/* Something addressed to this person that they have not read yet, above the
+   composer like the jump-to-latest button; one tap scrolls to it. */
+#unread-mention {
+  position: absolute;
+  left: 0.75rem;
+  bottom: 100%;
+  margin: 0 0 0.75rem;
+  padding: 0.4rem 0.8rem;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: var(--bg-message);
+  color: var(--fg);
+  font: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+}
+#unread-mention:not([hidden]) { display: block; }
+@media (hover: hover) { #unread-mention:hover { background: var(--bg-message-you); } }
 @media (hover: hover) { #scroll-to-bottom:hover { background: var(--bg-message-you); } }
 
 #mention-autocomplete {
