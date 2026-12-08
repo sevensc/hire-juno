@@ -1515,12 +1515,17 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
       const adapter = adapterFor(colleagueId, ROOM_CHANNEL_ID);
       if (!adapter || !colleague) return;
       const key = adapterKey(colleagueId, ROOM_CHANNEL_ID);
+      let answered = false;
+      let failed = false;
       adapter.onUpdate = (update) => {
         if (update.type === 'limit_notice') {
           broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, ...takeLimitNotice(update) });
           return;
         }
         if (update.type === 'message') {
+          // A turn can end with an empty text (only tool calls, or stopped early): that is no answer.
+          if (!String(update.text || '').trim()) return;
+          answered = true;
           roomConnection.post(update.text, { id: colleague.id, name: colleague.name });
           return;
         }
@@ -1534,8 +1539,9 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
         if (via) return Promise.resolve({ allow: true, via });
         return new Promise((resolve) => {
           const requestId = randomUUID();
-          pendingPermissions.set(requestId, { resolve });
-          broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'permission_request', requestId, ...request });
+          const asked = { channelId: ROOM_CHANNEL_ID, colleagueId, type: 'permission_request', requestId, ...request };
+          pendingPermissions.set(requestId, { resolve, asked });
+          broadcast(asked);
         });
       };
       broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'channel_typing', active: true });
@@ -1547,7 +1553,16 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
       const renew = setInterval(() => tellRoom(true), 20000);
       try {
         await adapter.sendMessage(prompt, attachments);
+      } catch (err) {
+        // The turn failed: said in the room, not left as a colleague who only started typing.
+        failed = true;
+        broadcast({ channelId: ROOM_CHANNEL_ID, type: 'channel_message', senderId: 'system', text: `${colleague.name} could not answer: ${err.message}` });
       } finally {
+        // A turn that ends without any reply (its process was stopped, say)
+        // looks like a colleague who typed and went quiet: said in the room.
+        if (!answered && !failed) {
+          broadcast({ channelId: ROOM_CHANNEL_ID, type: 'channel_message', senderId: 'system', text: `${colleague.name} stopped without an answer.` });
+        }
         clearInterval(renew);
         tellRoom(false);
         broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'channel_typing', active: false });
@@ -1644,6 +1659,9 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
             turns.push({ colleagueId, sessionId, thinking, text, trail, waiting });
           }
           ws.send(JSON.stringify({ type: 'live_state', turns }));
+          // A colleague may be waiting for an answer that was asked before
+          // this tab was there (a reload, a second device): it is asked again.
+          for (const { asked } of pendingPermissions.values()) if (asked) ws.send(JSON.stringify(asked));
         };
         sendLiveState();
 
@@ -1788,8 +1806,9 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
             }
             return new Promise((resolve) => {
               const requestId = randomUUID();
-              pendingPermissions.set(requestId, { resolve });
-              broadcast({ colleagueId, sessionId, type: 'permission_request', requestId, ...request });
+              const asked = { colleagueId, sessionId, type: 'permission_request', requestId, ...request };
+              pendingPermissions.set(requestId, { resolve, asked });
+              broadcast(asked);
             });
           };
         };
@@ -1947,8 +1966,9 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
               if (via) return Promise.resolve({ allow: true, via });
               return new Promise((resolve) => {
                 const requestId = randomUUID();
-                pendingPermissions.set(requestId, { resolve });
-                broadcast({ channelId, colleagueId, type: 'permission_request', requestId, ...request });
+                const asked = { channelId, colleagueId, type: 'permission_request', requestId, ...request };
+                pendingPermissions.set(requestId, { resolve, asked });
+                broadcast(asked);
               });
             };
 
