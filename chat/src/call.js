@@ -26,7 +26,7 @@ import { AUDIO_PRESETS, VIDEO_PRESETS, cameraConstraints, cleanQuality, limitSen
 // The noise filter is optional too: `loadNoise(track)` gives back
 // { track, stop } with a quieter version of the microphone track (see
 // noise-suppression.js).
-export function createCallController({ sendSignal, fetchIce, onChange, loadBlur, loadNoise, quality: initialQuality }) {
+export function createCallController({ sendSignal, fetchIce, onChange, onEvent, loadBlur, loadNoise, quality: initialQuality }) {
   let quality = cleanQuality(initialQuality);
   const tab = Math.random().toString(36).slice(2, 10);
   let me = null; // room member id of this person
@@ -58,6 +58,10 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
   const key = (member, t) => `${member}:${t}`;
   const myKey = () => key(me, tab);
   const changed = () => onChange?.(state());
+  // Things that happen in the call, told as they happen (for sounds): 'joined',
+  // 'left' (this tab), 'peer-joined', 'peer-left', 'mic' { on },
+  // 'transcribing' { on } (somebody else's).
+  const happened = (name, detail = {}) => onEvent?.(name, detail);
 
   function state() {
     for (const [k, o] of others) if (Date.now() - o.seen > 90000) others.delete(k);
@@ -230,6 +234,8 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
         if (joined) send(from, { kind: 'here', toTab: data.tab });
         return;
       case 'join':
+        // A tab that was not known in the call yet, while we are in it.
+        if (joined && !others.has(k) && !peers.has(k)) happened('peer-joined', { member: from });
         others.set(k, { member: from, seen: Date.now() });
         if (joined) {
           send(from, { kind: 'here', toTab: data.tab });
@@ -257,6 +263,7 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
         changed();
         return;
       case 'transcribing':
+        if (joined && Boolean(data.on) !== transcribing.has(k)) happened('transcribing', { on: Boolean(data.on), member: from });
         if (data.on) transcribing.set(k, from);
         else transcribing.delete(k);
         changed();
@@ -267,6 +274,7 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
         changed();
         return;
       case 'leave':
+        if (joined && (others.has(k) || peers.has(k))) happened('peer-left', { member: from });
         others.delete(k);
         clearTimeout(waitingFor.get(k));
         waitingFor.delete(k);
@@ -375,6 +383,7 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
       blurFailed = false;
       send('*', { kind: 'join' });
       changed();
+      happened('joined');
     },
     // Sends the screen to everyone in the call on the second video channel;
     // the camera keeps running.
@@ -429,6 +438,7 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
       local = null;
       joined = false;
       changed();
+      happened('left');
     },
     // A phone stops the microphone while the app is in the background and does
     // not always start it again: get a new one and put it on every connection.
@@ -464,6 +474,7 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
       for (const track of local?.getAudioTracks() || []) track.enabled = micOn;
       if (rawMic) rawMic.enabled = micOn;
       changed();
+      happened('mic', { on: micOn });
     },
     toggleCam() {
       camOn = !camOn;
