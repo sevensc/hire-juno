@@ -74,7 +74,7 @@ import { connectRoom } from './roomClient.js';
 import { reactionHint } from './reactions.js';
 import { createPusher } from './pushNotify.js';
 import { turnIceServers } from './turn.js';
-import { ROOM_CHANNEL_ID, TEAM_NOTIFY_MODES, TRANSCRIPT_READER, excerptOf, mentionsPerson, replyNote, roomContextLines, roomMentions, roomRow, shouldNotify, transcriptPrompt, transcriptWorthReading } from './room.js';
+import { ROOM_CHANNEL_ID, TEAM_NOTIFY_MODES, TRANSCRIPT_READER, excerptOf, mentionsPerson, replyNote, roomContextLines, roomMentions, roomRow, shouldNotify, transcriptPrompt, transcriptWorthReading, unreadMentions } from './room.js';
 
 // One colleague can now have several independent, parallel
 // conversations running at once (e.g. one session per topic) — each is its own adapter
@@ -1386,7 +1386,21 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
     // not in this instance's store. A colleague answers there only when
     // this instance's own person @mentions her, and then on this person's
     // Claude account; her reply goes to the room labelled as hers.
-    const roomState = { enabled: Boolean(socketPath && room), connected: false, you: null, members: [], messages: [], questions: [] };
+    const roomState = { enabled: Boolean(socketPath && room), connected: false, you: null, members: [], messages: [], questions: [], readUpTo: 0, receipts: [] };
+    // What the tabs need about reading: who read this person's messages (only
+    // about their own), and the messages addressed to them they have not read.
+    const roomReadInfo = () => {
+      const open = unreadMentions(roomState.messages, roomState.readUpTo, roomState.you);
+      return { receipts: roomState.receipts, unreadMentions: open.count, firstUnreadMention: open.firstId };
+    };
+    let lastUnreadSent = '';
+    const broadcastRoomUnread = () => {
+      const { unreadMentions: count, firstUnreadMention } = roomReadInfo();
+      const key = `${count}:${firstUnreadMention}`;
+      if (key === lastUnreadSent) return;
+      lastUnreadSent = key;
+      broadcast({ type: 'room_unread', unreadMentions: count, firstUnreadMention });
+    };
     // This person's choice of which team room messages notify them, kept in
     // ~/.hire-juno like the other per-person settings of a socket server.
     const teamNotifyFile = joinPath(homedir(), '.hire-juno', 'team-notifications.json');
@@ -1401,7 +1415,7 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
       id: ROOM_CHANNEL_ID,
       name: 'team',
       memberIds: readRoster(targetDir).map((c) => c.id),
-      room: { connected: roomState.connected, members: roomState.members, you: roomState.you, notify: teamNotify },
+      room: { connected: roomState.connected, members: roomState.members, you: roomState.you, notify: teamNotify, readUpTo: roomState.readUpTo, ...roomReadInfo() },
     });
     const broadcastRoomMessage = (message) => {
       const known = new Set(readRoster(targetDir).map((c) => c.id));
@@ -1418,19 +1432,36 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
       ? connectRoom({
           socketPath: room.socketPath,
           tokenFile: room.tokenFile,
-          onWelcome: ({ you, members, messages, questions = [] }) => {
+          onWelcome: ({ you, members, messages, questions = [], readUpTo = 0, receipts = [] }) => {
             roomState.questions = questions;
+            roomState.readUpTo = readUpTo;
+            roomState.receipts = receipts;
             broadcast({ type: 'open_questions', questions });
             roomState.you = you;
             roomState.members = members;
             roomState.messages = messages;
             // `synced`: the room's history is here now, tabs can load it.
-            broadcast({ type: 'room_state', connected: true, members, you, synced: true });
+            lastUnreadSent = '';
+            broadcast({ type: 'room_state', connected: true, members, you, synced: true, readUpTo, ...roomReadInfo() });
           },
           onMessage: (message) => {
             roomState.messages.push(message);
             if (roomState.messages.length > 500) roomState.messages.splice(0, roomState.messages.length - 500);
             broadcastRoomMessage(message);
+            broadcastRoomUnread();
+          },
+          // Somebody read further in what this person wrote.
+          onReceipt: ({ reader, upTo, at }) => {
+            const known = roomState.receipts.find((r) => r.reader.id === reader.id);
+            if (known) Object.assign(known, { upTo: Math.max(known.upTo, upTo), at });
+            else roomState.receipts.push({ reader, upTo, at });
+            broadcast({ type: 'room_receipt', reader, upTo, at });
+          },
+          // This person's own cursor moved (read in a tab, here or on another device).
+          onCursor: (upTo) => {
+            roomState.readUpTo = Math.max(roomState.readUpTo, upTo);
+            broadcast({ type: 'room_cursor', upTo: roomState.readUpTo });
+            broadcastRoomUnread();
           },
           onSignal: (from, data) => broadcast({ type: 'call_signal', from, data }),
           onReactions: (messageId, reactions) => {
@@ -2071,6 +2102,12 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
                 }
               }
             }
+            return;
+          }
+
+          // A tab of this person has had the room messages up to `upTo` in view.
+          if (payload.type === 'room_read') {
+            if (roomConnection && Number.isInteger(payload.upTo) && payload.upTo > roomState.readUpTo) roomConnection.read(payload.upTo);
             return;
           }
 

@@ -87,14 +87,26 @@ export function mentionsPerson(text, name) {
 // member this chat belongs to.
 export const TEAM_NOTIFY_MODES = ['all', 'mentions', 'people', 'mine'];
 
+// Whether a room message is addressed to this person: @name, a reply to one
+// of their messages, or a quote of them.
+export function addressesYou(message, you) {
+  const quoted = String(message.text || '').match(/^> \*\*(.+?):\*\*/);
+  const repliesToYou = Boolean(message.replyTo && !message.replyTo.agent && message.replyTo.memberId === you?.id);
+  return mentionsPerson(message.text, you?.name) || repliesToYou || Boolean(quoted && quoted[1].toLowerCase() === String(you?.name || '').toLowerCase());
+}
+
+// Messages addressed to this person that they have not read yet (newer than
+// their read cursor, not their own): { count, firstId }.
+export function unreadMentions(messages, readUpTo, you) {
+  const open = (messages || []).filter((m) => m.id > (readUpTo || 0) && !(m.memberId === you?.id && !m.agent) && addressesYou(m, you));
+  return { count: open.length, firstId: open.length ? open[0].id : null };
+}
+
 export function shouldNotify(mode, message, you) {
   if (!message || message.memberId === you?.id && !message.agent) return false; // own messages
   switch (mode) {
-    case 'mentions': {
-      const quoted = String(message.text || '').match(/^> \*\*(.+?):\*\*/);
-      const repliesToYou = Boolean(message.replyTo && !message.replyTo.agent && message.replyTo.memberId === you?.id);
-      return mentionsPerson(message.text, you?.name) || repliesToYou || Boolean(quoted && quoted[1].toLowerCase() === String(you?.name || '').toLowerCase());
-    }
+    case 'mentions':
+      return addressesYou(message, you);
     case 'people':
       return !message.agent;
     case 'mine':
