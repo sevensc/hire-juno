@@ -9446,6 +9446,16 @@
       }
       return;
     }
+    if (update.type === "room_artifact_deleted") {
+      for (const [channelId, list2] of channelMessages) {
+        const kept = list2.filter((m4) => !(m4.roomId != null && (update.messageIds || []).includes(m4.roomId)));
+        if (kept.length !== list2.length) channelMessages.set(channelId, kept);
+      }
+      if (!artifactViewerEl.hidden && artifactViewerEl.dataset.artifactId === String(update.id)) closeArtifact();
+      if (activeChannelId && channelsById.get(activeChannelId)?.room) renderChannelMessages();
+      refreshCallChat();
+      return;
+    }
     if (update.type === "room_receipt") {
       const room = roomChannelOf()?.room;
       if (room) {
@@ -9578,6 +9588,10 @@
         ...a3,
         dataUrl: a3.url || `data:${a3.mimeType};base64,${a3.data}`
       }));
+      if (awaitingTranscriptEcho && update.artifact && update.senderId === "you" && update.text === awaitingTranscriptEcho) {
+        awaitingTranscriptEcho = null;
+        clearTranscriptBackup();
+      }
       const trail = channelPendingTrail.get(update.senderId) || [];
       if (channelThinkingStreaming.has(update.senderId)) {
         trail.push({ kind: "thinking", text: channelThinkingStreaming.get(update.senderId).text });
@@ -10874,6 +10888,7 @@ ${source}`;
   });
   async function openArtifact(id) {
     artifactViewerEl.hidden = false;
+    artifactViewerEl.dataset.artifactId = String(id);
     artifactViewerEl.innerHTML = '<div class="artifact-viewer__panel"><p>Loading\u2026</p></div>';
     let artifact = null;
     try {
@@ -11111,6 +11126,7 @@ ${source}`;
     artifactViewerEl.hidden = true;
     artifactViewerEl.innerHTML = "";
     delete artifactViewerEl.dataset.view;
+    delete artifactViewerEl.dataset.artifactId;
   }
   artifactViewerEl.addEventListener("click", (event) => {
     if (event.target === artifactViewerEl) closeArtifact();
@@ -11144,6 +11160,7 @@ ${source}`;
     }
   });
   var transcriptChannelId = null;
+  var awaitingTranscriptEcho = null;
   async function toggleTranscript() {
     if (transcriber.state().running) {
       await finishTranscript();
@@ -11179,7 +11196,7 @@ ${title} (${backup.lines.length} lines)
 
 Post it to #team now? Cancel keeps it for the next time.`)) {
       socket.send(JSON.stringify({ type: "room_artifact", kind: "transcript", title: `${title} (recovered)`, content }));
-      clearTranscriptBackup();
+      awaitingTranscriptEcho = `${title} (recovered)`;
     }
   })();
   async function finishTranscript() {
@@ -11188,7 +11205,7 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
     if (!result) return;
     const { title, content } = transcriptArtifact(result);
     socket.send(JSON.stringify({ type: "room_artifact", kind: "transcript", title, content }));
-    clearTranscriptBackup();
+    awaitingTranscriptEcho = title;
   }
   var canBlurBackground = typeof WebAssembly === "object" && typeof Worker === "function" && typeof HTMLCanvasElement.prototype.captureStream === "function";
   var backgroundBlurModule = null;
@@ -11622,7 +11639,7 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
     ${menu ? m2`<${GithubCardMenu} key=${menu} gref=${gref} preview=${preview} menu=${menu} onDone=${() => setMenu(null)} />` : null}
   </div>`;
   }
-  function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, onToggleTrailEntry, onWithdraw, variant = null, onReply = null, onReact = null, accent = null, onEmoji = null, roomYouId = null, receipt = null }) {
+  function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, onToggleTrailEntry, onWithdraw, variant = null, onReply = null, onReact = null, accent = null, onEmoji = null, roomYouId = null, receipt = null, onDelete = null }) {
     const isToolUse = item.toolInput !== void 0;
     const time = formatMessageTime(item.createdAt);
     const reactions = item.reactions || [];
@@ -11691,6 +11708,7 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
       e3.stopPropagation();
       toggleReactionPicker(pickerKey);
     }}>React</button>` : null}
+                  ${onDelete ? m2`<button type="button" class="copy-button" aria-label="Delete this document for everybody" onClick=${onDelete}>Delete</button>` : null}
                   ${item.text && !item.artifact ? m2`<button type="button" class="copy-button" aria-label="Copy message as Markdown" onClick=${(event) => copyWithFeedback(item.text, event.currentTarget)}>Copy</button>` : null}
                   ${item.pending ? m2`<time class="message__time">${item.kind === "queue" ? "Queued, answered after this turn" : "Waiting, not read yet"}</time>
                         ${item.canCancel && item.clientId ? m2`<button type="button" class="withdraw-button" disabled=${Boolean(item.withdrawing)} aria-label="Withdraw this message, it has not been read yet" onClick=${onWithdraw}>Withdraw</button>` : null}` : time ? m2`<time class="message__time">${time}</time>` : null}
@@ -11944,6 +11962,7 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
       roomYouId=${isRoom ? channelsById.get(activeChannelId)?.room?.you?.id || null : null}
       receipt=${isRoom ? receiptLine(item) : null}
       onEmoji=${isRoom && item.roomId != null && !item.pending ? (emoji) => toggleRoomReaction(item.roomId, emoji) : null}
+      onDelete=${isRoom && item.artifact && item.roomId != null ? () => deleteRoomArtifact(item) : null}
     />`;
     };
     R(
@@ -13133,6 +13152,11 @@ ${words}`;
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeReactionPicker();
   });
+  function deleteRoomArtifact(item) {
+    if (!item.artifact || socket.readyState !== WebSocket.OPEN) return;
+    if (!window.confirm(`Delete \u201C${item.artifact.title}\u201D from the room for everybody? This cannot be undone.`)) return;
+    socket.send(JSON.stringify({ type: "room_artifact_delete", id: item.artifact.id }));
+  }
   function jumpToRoomMessage(roomId) {
     const el = messagesEl.querySelector(`.message[data-room-id="${Number(roomId)}"]`);
     if (!el) return;
