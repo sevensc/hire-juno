@@ -49,6 +49,7 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
   let noiseFailed = false;
   let micBusy = false;
   const attempts = new Map(); // peer key -> how often its connection was set up again
+  const waitingFor = new Map(); // peer key -> timer of a tab that waits for the other side's offer
   let screen = null; // MediaStream of a shared screen, while sharing
   const sharingPeers = new Set(); // keys of peers sharing their screen
   const transcribing = new Map(); // key -> member of tabs writing a transcript
@@ -162,6 +163,26 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
     else send(member, { kind: 'redo', toTab: peerTab });
   }
 
+  // A tab that is in the call but has the smaller key waits for its offer. If
+  // none comes (a signal got lost on the way, or the other side still holds
+  // an old connection), it asks for one, up to three times. Without this the
+  // waiting side had nothing to retry: its timer only exists once a
+  // connection object does.
+  function waitForOffer(member, peerTab) {
+    const k = key(member, peerTab);
+    clearTimeout(waitingFor.get(k));
+    waitingFor.set(k, setTimeout(() => {
+      waitingFor.delete(k);
+      if (!joined || !others.has(k) || peers.has(k)) return; // an existing connection retries by itself
+      const n = (attempts.get(k) || 0) + 1;
+      attempts.set(k, n);
+      if (n > 3) return;
+      console.warn(`call: no offer from ${k}, asking for one (${n}/3)`);
+      send(member, { kind: 'redo', toTab: peerTab });
+      waitForOffer(member, peerTab);
+    }, 8000));
+  }
+
   function dropPeer(k) {
     const peer = peers.get(k);
     if (!peer) return;
@@ -197,6 +218,7 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
     if (old && ['failed', 'closed', 'disconnected'].includes(old.pc.connectionState)) dropPeer(key(member, peerTab));
     if (peers.has(key(member, peerTab))) return;
     if (myKey() > key(member, peerTab)) offerTo(member, peerTab).catch(() => dropPeer(key(member, peerTab)));
+    else waitForOffer(member, peerTab);
   }
 
   async function handle(from, data) {
@@ -221,7 +243,10 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
         changed();
         return;
       case 'redo':
-        if (joined && others.has(k)) {
+        // Asking for a new connection also tells us the tab is in the call,
+        // even when its "join" never got here.
+        if (joined) {
+          others.set(k, { member: from, seen: Date.now() });
           dropPeer(k);
           meet(from, data.tab);
         }
@@ -243,11 +268,19 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
         return;
       case 'leave':
         others.delete(k);
+        clearTimeout(waitingFor.get(k));
+        waitingFor.delete(k);
         dropPeer(k);
         changed();
         return;
       case 'offer': {
         if (!joined) return;
+        // An offer for a tab we already hold a connection to means the other
+        // side set it up again (after a reload, or asked to): the old one is
+        // replaced, not built upon.
+        dropPeer(k);
+        clearTimeout(waitingFor.get(k));
+        waitingFor.delete(k);
         const peer = peerFor(from, data.tab);
         await peer.pc.setRemoteDescription(data.sdp);
         // The offer's second video channel, if the other side has one
@@ -377,6 +410,8 @@ export function createCallController({ sendSignal, fetchIce, onChange, loadBlur,
         screen = null;
       }
       send('*', { kind: 'leave' });
+      for (const timer of waitingFor.values()) clearTimeout(timer);
+      waitingFor.clear();
       for (const k of [...peers.keys()]) dropPeer(k);
       for (const track of local?.getTracks() || []) track.stop();
       rawCam?.stop();
