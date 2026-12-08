@@ -10124,14 +10124,71 @@
     return [...othersTypingNames(), ...colleagues];
   }
   var typingLine = (names) => names.length ? `${names.join(", ")} ${names.length > 1 ? "are" : "is"} typing\u2026` : "";
-  var callQualityOpen = false;
-  var callQualityEl = null;
-  function callQualityPanel(state) {
-    if (!callQualityEl) {
-      const panel = document.createElement("div");
-      panel.className = "call-quality";
+  var CALL_ICON_PATHS = {
+    mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><line x1="12" y1="18" x2="12" y2="21"/>',
+    micOff: '<path d="M15 9.3V6a3 3 0 0 0-5.7-1.3"/><path d="M9 9v2a3 3 0 0 0 4.6 2.5"/><path d="M19 11a7 7 0 0 1-1.1 3.8"/><path d="M5 11a7 7 0 0 0 10.8 5.9"/><line x1="12" y1="18" x2="12" y2="21"/><line x1="3" y1="3" x2="21" y2="21"/>',
+    cam: '<rect x="2" y="6" width="14" height="12" rx="2"/><path d="M16 10l6-3v10l-6-3z"/>',
+    camOff: '<path d="M10.5 6H14a2 2 0 0 1 2 2v3.5l6-4.5v10"/><path d="M16 16v0a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h1"/><line x1="2" y1="2" x2="22" y2="22"/>',
+    share: '<rect x="2" y="4" width="20" height="13" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="12" y1="13.5" x2="12" y2="7.5"/><polyline points="9.5 10 12 7.5 14.5 10"/>',
+    transcript: '<rect x="3" y="5" width="18" height="14" rx="2"/><line x1="7" y1="10" x2="13" y2="10"/><line x1="15.5" y1="10" x2="17" y2="10"/><line x1="7" y1="14" x2="9" y2="14"/><line x1="11.5" y1="14" x2="17" y2="14"/>',
+    chat: '<path d="M4 4h16v12H8l-4 4V4z"/><line x1="8" y1="9" x2="16" y2="9"/><line x1="8" y1="13" x2="13" y2="13"/>',
+    settings: '<line x1="5" y1="4" x2="5" y2="20"/><circle cx="5" cy="9" r="2"/><line x1="12" y1="4" x2="12" y2="20"/><circle cx="12" cy="15" r="2"/><line x1="19" y1="4" x2="19" y2="20"/><circle cx="19" cy="7" r="2"/>',
+    leave: '<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><polyline points="10 17 5 12 10 7"/><line x1="5" y1="12" x2="15" y2="12"/>',
+    minimize: '<polyline points="6 9 12 15 18 9"/>',
+    popout: '<path d="M14 4h6v6"/><line x1="20" y1="4" x2="11" y2="13"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+    pip: '<rect x="2" y="4" width="20" height="16" rx="2"/><rect x="12" y="12" width="7" height="5" rx="1"/>',
+    back: '<polyline points="9 14 4 9 9 4"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>',
+    expand: '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',
+    close: '<line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/>'
+  };
+  var callIcon = (name) => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${CALL_ICON_PATHS[name]}</svg>`;
+  function callControl({ key, icon, label, caption = label, onClick, tone = "", iconOnly = false }) {
+    const b2 = document.createElement("button");
+    b2.type = "button";
+    b2.className = ["call-control", ...tone.split(" ").filter(Boolean).map((t4) => `call-control--${t4}`)].join(" ");
+    b2.dataset.callControl = key;
+    b2.setAttribute("aria-label", label);
+    if (iconOnly) b2.title = label;
+    const iconBox = document.createElement("span");
+    iconBox.className = "call-control__icon";
+    iconBox.innerHTML = callIcon(icon);
+    b2.appendChild(iconBox);
+    if (!iconOnly) {
+      const text2 = document.createElement("span");
+      text2.className = "call-control__label";
+      text2.textContent = caption;
+      b2.appendChild(text2);
+    }
+    b2.addEventListener("click", onClick);
+    return b2;
+  }
+  var callFocusWanted = null;
+  function focusedCallControl() {
+    for (const doc of [document, callPopWindow?.document, callPipWindow?.document]) {
+      const key = doc?.activeElement?.dataset?.callControl;
+      if (key) return key;
+    }
+    return null;
+  }
+  function restoreCallControlFocus(root, key) {
+    if (!root || !key) return;
+    root.querySelector(`[data-call-control="${key}"]`)?.focus();
+  }
+  var callSettingsOpen = false;
+  var callSettingsEl = null;
+  function callSettingsPanel(state) {
+    if (!callSettingsEl) {
+      const panel = document.createElement("section");
+      panel.className = "call-settings";
+      panel.id = "call-settings";
+      panel.setAttribute("aria-labelledby", "call-settings-title");
+      const title = document.createElement("h2");
+      title.className = "call-settings__title";
+      title.id = "call-settings-title";
+      title.textContent = "Audio and video";
       const field = (labelText, presets, key) => {
         const label = document.createElement("label");
+        label.className = "call-settings__field";
         const name = document.createElement("span");
         name.textContent = labelText;
         const select = document.createElement("select");
@@ -10149,18 +10206,56 @@
         label.append(name, select);
         return { label, select };
       };
-      const video = field("Video", VIDEO_PRESETS, "video");
-      const sound = field("Sound", AUDIO_PRESETS, "audio");
+      const toggle = (labelText, onChange) => {
+        const label = document.createElement("label");
+        label.className = "call-settings__toggle";
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        const name = document.createElement("span");
+        name.textContent = labelText;
+        const note = document.createElement("small");
+        note.className = "call-settings__note";
+        box.addEventListener("change", () => onChange(box.checked));
+        label.append(box, name, note);
+        return { label, box, note };
+      };
+      const video = field("Video quality", VIDEO_PRESETS, "video");
+      const sound = field("Sound quality", AUDIO_PRESETS, "audio");
+      const noise = toggle("Noise filter", (on) => {
+        callNoisePreference.set(on);
+        call.setNoiseFilter(on);
+      });
+      const blur = toggle("Blur background", (on) => {
+        callBlurPreference.set(on);
+        call.setBlur(on);
+      });
       const hint = document.createElement("small");
+      hint.className = "call-settings__hint";
       hint.textContent = "Everyone in the call is sent your picture separately: higher quality uses more of your upload.";
-      panel.append(video.label, sound.label, hint);
-      panel.videoSelect = video.select;
-      panel.soundSelect = sound.select;
-      callQualityEl = panel;
+      panel.append(title, video.label, sound.label, noise.label, blur.label, hint);
+      panel.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape") return;
+        event.stopPropagation();
+        callSettingsOpen = false;
+        callFocusWanted = "settings";
+        renderCall(call.state());
+      });
+      Object.assign(panel, { videoSelect: video.select, soundSelect: sound.select, noise, blur });
+      callSettingsEl = panel;
     }
-    callQualityEl.videoSelect.value = state.quality.video;
-    callQualityEl.soundSelect.value = state.quality.audio;
-    return callQualityEl;
+    const p3 = callSettingsEl;
+    p3.videoSelect.value = state.quality.video;
+    p3.soundSelect.value = state.quality.audio;
+    const showToggle = (t4, available, on, busy, failed) => {
+      t4.label.hidden = !available;
+      t4.box.checked = on;
+      t4.box.disabled = busy;
+      t4.note.textContent = busy ? "Loading\u2026" : failed ? "Could not start. Try again." : "";
+      t4.label.classList.toggle("call-settings__toggle--failed", Boolean(failed && !busy));
+    };
+    showToggle(p3.noise, state.canFilterNoise, state.noiseOn, state.noiseBusy, state.noiseFailed);
+    showToggle(p3.blur, state.canBlur, state.blurOn, state.blurBusy, state.blurFailed);
+    return p3;
   }
   var callChatOpen = false;
   var callChatUnread = 0;
@@ -10185,9 +10280,12 @@
       const close = document.createElement("button");
       close.type = "button";
       close.className = "call-chat__close";
-      close.textContent = "Close";
+      close.setAttribute("aria-label", "Close chat");
+      close.title = "Close chat";
+      close.innerHTML = callIcon("close");
       close.addEventListener("click", () => {
         callChatOpen = false;
+        callFocusWanted = "chat";
         renderCall(call.state());
       });
       head.append(title, close);
@@ -10320,32 +10418,8 @@
     }
     const sharing = state.peers.find((p3) => p3.sharing);
     const big = callSpotlight || (sharing ? screenTileKey(sharing) : null);
-    const control = (label, active, onClick, extra = "") => {
-      const b2 = document.createElement("button");
-      b2.type = "button";
-      b2.className = `call-control${active ? "" : " call-control--off"}${extra}`;
-      b2.textContent = label;
-      b2.addEventListener("click", onClick);
-      return b2;
-    };
-    const noiseControl = (callState) => {
-      const label = callState.noiseBusy ? "Loading filter\u2026" : callState.noiseFailed ? "Filter failed, retry" : callState.noiseOn ? "Noise filter on" : "Noise filter off";
-      const b2 = control(label, callState.noiseOn, () => {
-        callNoisePreference.set(!callState.noiseOn);
-        call.setNoiseFilter(!callState.noiseOn);
-      });
-      b2.disabled = callState.noiseBusy;
-      return b2;
-    };
-    const blurControl = (callState) => {
-      const label = callState.blurBusy ? "Loading blur\u2026" : callState.blurFailed ? "Blur failed, retry" : callState.blurOn ? "Unblur" : "Blur background";
-      const b2 = control(label, true, () => {
-        callBlurPreference.set(!callState.blurOn);
-        call.setBlur(!callState.blurOn);
-      });
-      b2.disabled = callState.blurBusy;
-      return b2;
-    };
+    const focusKey = callFocusWanted || focusedCallControl();
+    callFocusWanted = null;
     const leave = async () => {
       if (transcriber.state().running) await finishTranscript();
       callMinimized = false;
@@ -10353,6 +10427,31 @@
       callPopWindow?.close();
       call.leave();
     };
+    const micControl = (iconOnly = false) => callControl({
+      key: "mic",
+      icon: state.micOn ? "mic" : "micOff",
+      label: state.micOn ? "Mute" : "Unmute",
+      tone: state.micOn ? "" : "muted",
+      onClick: () => call.toggleMic(),
+      iconOnly
+    });
+    const camControl = (iconOnly = false) => callControl({
+      key: "cam",
+      icon: state.camOn ? "cam" : "camOff",
+      label: state.camOn ? "Camera off" : "Camera on",
+      caption: state.camOn ? "Stop video" : "Start video",
+      tone: state.camOn ? "" : "muted",
+      onClick: () => call.toggleCam(),
+      iconOnly
+    });
+    const leaveControl = (iconOnly = false) => callControl({
+      key: "leave",
+      icon: "leave",
+      label: "Leave",
+      tone: "leave",
+      onClick: leave,
+      iconOnly
+    });
     const ts = transcriber.state();
     if (ts.running) {
       transcriber.sync([
@@ -10362,19 +10461,19 @@
     }
     const mainKey = big || state.peers[0]?.key || "local";
     if (callPipWindow) {
-      const back = () => callPipWindow?.close();
       const bar = document.createElement("div");
       bar.className = "call-mini__bar";
       bar.append(
-        control("Back", true, back),
-        control(state.micOn ? "Mute" : "Unmute", state.micOn, () => call.toggleMic()),
-        control(state.camOn ? "Cam off" : "Cam on", state.camOn, () => call.toggleCam()),
-        control("Leave", true, leave, " call-control--leave")
+        callControl({ key: "back", icon: "back", label: "Back to the page", onClick: () => callPipWindow?.close(), iconOnly: true }),
+        micControl(true),
+        camControl(true),
+        leaveControl(true)
       );
       callPipWindow.document.body.replaceChildren(compactCallStage(tiles, mainKey, () => {
       }), bar);
       callOverlayEl.hidden = true;
       callOverlayEl.replaceChildren();
+      restoreCallControlFocus(callPipWindow.document.body, focusKey);
       resumeCallVideos(tiles);
       return;
     }
@@ -10383,16 +10482,18 @@
     if (callMinimized && !inPop) {
       const expand = () => {
         callMinimized = false;
+        callFocusWanted = "minimize";
         renderCall(call.state());
       };
       const bar = document.createElement("div");
       bar.className = "call-mini__bar";
       bar.append(
-        control("Expand", true, expand),
-        control(state.micOn ? "Mute" : "Unmute", state.micOn, () => call.toggleMic()),
-        control("Leave", true, leave, " call-control--leave")
+        callControl({ key: "expand", icon: "expand", label: "Expand the call", onClick: expand, iconOnly: true }),
+        micControl(true),
+        leaveControl(true)
       );
       callOverlayEl.replaceChildren(compactCallStage(tiles, mainKey, expand), bar);
+      restoreCallControlFocus(callOverlayEl, focusKey);
       resumeCallVideos(tiles);
       return;
     }
@@ -10410,46 +10511,99 @@
       stage.className = `call-grid call-grid--${Math.min(tiles.size, 4)}`;
       for (const tile of tiles.values()) stage.appendChild(tile);
     }
-    const controls = document.createElement("div");
-    controls.className = "call-controls";
+    const topbar = document.createElement("div");
+    topbar.className = "call-topbar";
     const pipVideo = pictureInPictureVideo();
     const pipAvailable = Boolean(window.documentPictureInPicture) || Boolean(pipVideo && (document.pictureInPictureEnabled || pipVideo.webkitSupportsPresentationMode?.("picture-in-picture")));
-    controls.append(
-      ...inPop ? [control("Back to page", true, () => callPopWindow?.close())] : [
-        control("Minimize", true, () => {
+    const spacer = document.createElement("span");
+    spacer.className = "call-topbar__spacer";
+    if (inPop) {
+      topbar.append(callControl({ key: "back", icon: "back", label: "Back to the page", caption: "Back to page", onClick: () => callPopWindow?.close() }));
+    } else {
+      topbar.append(
+        callControl({ key: "minimize", icon: "minimize", label: "Minimize", onClick: () => {
           callMinimized = true;
+          callFocusWanted = "expand";
           renderCall(call.state());
-        }),
-        control("Pop out", true, () => openCallPopout())
-      ],
-      ...pipAvailable && !inPop ? [control("Small window", true, () => openCallWindow())] : [],
-      control(state.micOn ? "Mute" : "Unmute", state.micOn, () => call.toggleMic()),
-      control(state.camOn ? "Camera off" : "Camera on", state.camOn, () => call.toggleCam()),
-      ...state.canFilterNoise ? [noiseControl(state)] : [],
-      ...state.canBlur ? [blurControl(state)] : [],
-      ...state.canShareScreen ? [control(state.screen ? "Stop sharing" : "Share screen", !state.screen, () => {
-        (state.screen ? call.stopScreen() : call.shareScreen()).catch(() => {
-        });
-      })] : [],
-      control("Quality", !callQualityOpen, () => {
-        callQualityOpen = !callQualityOpen;
-        renderCall(call.state());
-      }),
-      ...callChatId() ? [control(callChatOpen ? "Hide chat" : `Chat${callChatUnread ? ` (${callChatUnread})` : ""}${callChatWaitsForYou() ? " \xB7 needs you" : ""}`, true, () => {
-        callChatOpen = !callChatOpen;
-        if (callChatOpen) callChatUnread = 0;
-        renderCall(call.state());
-      })] : [],
-      control("Leave", true, leave, " call-control--leave")
-    );
-    const canTranscribe = !/iPhone|iPad|Android/.test(navigator.userAgent);
-    if (canTranscribe && (ts.running || !state.transcribedBy.length)) {
-      controls.append(control(
-        ts.running ? "Stop transcript" : ts.progress != null ? `Loading model ${ts.progress}%` : "Transcribe",
-        !ts.running,
-        () => toggleTranscript()
-      ));
+        } }),
+        spacer,
+        callControl({ key: "popout", icon: "popout", label: "Pop out", onClick: () => openCallPopout() }),
+        ...pipAvailable ? [callControl({ key: "pip", icon: "pip", label: "Small window", onClick: () => openCallWindow() })] : []
+      );
     }
+    const group = (...items) => {
+      const g2 = document.createElement("div");
+      g2.className = "call-controls__group";
+      g2.append(...items.filter(Boolean));
+      return g2;
+    };
+    const canTranscribe = !/iPhone|iPad|Android/.test(navigator.userAgent);
+    const transcriptControl = canTranscribe && (ts.running || !state.transcribedBy.length) ? callControl({
+      key: "transcript",
+      icon: "transcript",
+      label: ts.running ? "Stop transcript" : ts.progress != null ? `Loading model ${ts.progress}%` : "Transcribe",
+      caption: ts.running ? "Stop transcript" : ts.progress != null ? `Loading ${ts.progress}%` : "Transcribe",
+      tone: ts.running ? "on" : "",
+      onClick: () => toggleTranscript()
+    }) : null;
+    const shareControl = state.canShareScreen ? callControl({
+      key: "share",
+      icon: "share",
+      label: state.screen ? "Stop sharing" : "Share screen",
+      caption: state.screen ? "Stop sharing" : "Share",
+      tone: state.screen ? "on" : "",
+      onClick: () => (state.screen ? call.stopScreen() : call.shareScreen()).catch(() => {
+      })
+    }) : null;
+    let chatControl = null;
+    if (callChatId()) {
+      const waits = callChatWaitsForYou();
+      chatControl = callControl({
+        key: "chat",
+        icon: "chat",
+        label: callChatOpen ? "Hide chat" : `Chat${callChatUnread ? ` (${callChatUnread} new)` : ""}${waits ? ", needs you" : ""}`,
+        caption: "Chat",
+        tone: [callChatOpen ? "on" : "", waits ? "attention" : ""].join(" "),
+        onClick: () => {
+          callChatOpen = !callChatOpen;
+          if (callChatOpen) callChatUnread = 0;
+          renderCall(call.state());
+        }
+      });
+      const iconBox = chatControl.querySelector(".call-control__icon");
+      if (callChatUnread && !callChatOpen) {
+        const count = document.createElement("span");
+        count.className = "call-control__badge";
+        count.textContent = callChatUnread > 99 ? "99+" : String(callChatUnread);
+        iconBox.appendChild(count);
+      }
+      if (waits && !callChatOpen) {
+        const caption = chatControl.querySelector(".call-control__label");
+        caption.textContent = "needs you";
+        caption.classList.add("call-control__label--flag");
+      }
+    }
+    const settingsFailed = state.canFilterNoise && state.noiseFailed && !state.noiseBusy || state.canBlur && state.blurFailed && !state.blurBusy;
+    const settingsControl = callControl({
+      key: "settings",
+      icon: "settings",
+      label: settingsFailed ? "Settings, a filter could not start" : "Settings",
+      caption: "Settings",
+      tone: [callSettingsOpen ? "on" : "", settingsFailed ? "warn" : ""].join(" "),
+      onClick: () => {
+        callSettingsOpen = !callSettingsOpen;
+        renderCall(call.state());
+      }
+    });
+    settingsControl.setAttribute("aria-expanded", String(callSettingsOpen));
+    settingsControl.setAttribute("aria-controls", "call-settings");
+    const controls = document.createElement("div");
+    controls.className = "call-controls";
+    controls.append(
+      group(micControl(), camControl(), shareControl, transcriptControl),
+      group(chatControl, settingsControl),
+      group(leaveControl())
+    );
     const status = document.createElement("p");
     status.className = "call-status";
     const others = state.transcribedBy.map(roomMemberName);
@@ -10466,7 +10620,7 @@
     layout.className = "call-layout";
     const column = document.createElement("div");
     column.className = "call-main";
-    column.append(stage, ...callQualityOpen ? [callQualityPanel(state)] : [], status, controls);
+    column.append(topbar, stage, status, ...callSettingsOpen ? [callSettingsPanel(state)] : [], controls);
     layout.append(column);
     let panel = null;
     let hadFocus = false;
@@ -10477,6 +10631,8 @@
       selection = [panel.ta.selectionStart, panel.ta.selectionEnd];
       layout.append(panel);
     }
+    const settingsField = callSettingsOpen && callSettingsEl?.contains(callSettingsEl.getRootNode().activeElement) ? callSettingsEl.getRootNode().activeElement : null;
+    const root = inPop ? callPopRoot : callOverlayEl;
     if (inPop) {
       callPopRoot.replaceChildren(layout);
       callOverlayEl.hidden = true;
@@ -10491,6 +10647,8 @@
         panel.ta.setSelectionRange(selection[0], selection[1]);
       }
     }
+    if (settingsField?.isConnected) settingsField.focus();
+    else if (!hadFocus) restoreCallControlFocus(root, focusKey);
     resumeCallVideos(tiles);
   }
   var artifactViewerEl = document.createElement("div");

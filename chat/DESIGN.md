@@ -408,6 +408,82 @@ confirmation, a dialog whose result the rest of the UI depends on). A
 search, a filter, an inline detail view — anything the reader might
 want open *while* looking at what's behind it — is a disclosure.
 
+## The call screen
+
+The video call has its own dark surface in both themes (`--call-*`
+tokens on `:root`, single values rather than `light-dark()` pairs). Its
+controls are sorted by what they are for, not lined up as equals:
+
+- **The bar under the pictures** holds what is done *during* the call,
+  in three groups: microphone, camera, screen and transcript; then chat
+  and settings; then Leave, apart from the rest so it is not hit while
+  reaching for the microphone. Each control is an icon in a 3rem circle
+  with a caption below. Leave is a red circle on a phone and a red pill
+  with icon and word from 721px up.
+- **The strip above the pictures** holds where the call is *shown*:
+  Minimize (into a corner of the page), Pop out (a browser window of its
+  own) and Small window (always on top). They are window actions, not
+  call controls, so they get quiet buttons — icon only on a phone,
+  icon and word from 721px up. In the popped-out window the strip holds
+  "Back to page" instead.
+- **Settings** (video quality, sound quality, noise filter, background
+  blur) are chosen once per call or per device, so they sit in one card
+  behind one button rather than as four controls in the bar. The card is
+  a disclosure (see "Disclosure panels are not modals"): `aria-expanded`/`aria-controls` on its
+  button, Escape closes it and returns focus to the button. A filter that
+  failed to start puts an amber dot on the Settings button and says so
+  next to its checkbox.
+- **The corner and small-window bars** are icon only (four captioned
+  buttons do not fit a 280px window), 2.75rem high, with `title` and
+  `aria-label` on each button.
+
+State is never carried by colour alone. Tones, as classes on
+`.call-control`:
+
+| Tone | Meaning | Also shown by |
+| --- | --- | --- |
+| `--muted` | Something of yours is off (microphone, camera): white circle, dark icon | Slashed icon, label "Unmute" / "Camera on" |
+| `--on` | A feature or panel is active (sharing, transcript, chat or settings open): accent circle | Label "Stop sharing" / "Stop transcript" / "Hide chat"; `aria-expanded` on Settings |
+| `--attention` | A colleague waits for your answer in the chat: amber ring round the chat icon | The caption becomes "needs you" on an amber label; the accessible name ends in ", needs you" |
+| `--warn` | A filter in the settings could not start: amber dot on the Settings icon | Accessible name "Settings, a filter could not start"; the note in the card |
+| `--leave` | Ends the call: red | Its own icon, its own word, its own group |
+
+Unread chat messages show as a count on the chat icon, also while the
+panel is closed.
+
+**Focus survives a redraw.** `renderCall` rebuilds the controls on every
+change of the call (a mute, someone joining). Each control carries a
+stable `data-call-control` key, the label may change but the key does
+not, and the focused key is put back on the new button after the
+redraw — otherwise every keyboard toggle would drop the focus to
+`<body>`. Closing a panel or switching between full view and corner
+moves the focus to the control that undoes it.
+
+Measured contrast (WCAG formula, thresholds in the table further down):
+
+| Pair | Ratio |
+| --- | --- |
+| Icon `#ffffff` on control `#26272c` | 14.90:1 |
+| Icon `#1b1b1f` on the muted circle `#ffffff` | 17.17:1 |
+| Icon and count `#ffffff` on `--call-on` `#4a6ae6` | 4.67:1 |
+| On circle `#4a6ae6` against the resting circle `#26272c` | 3.19:1 |
+| Word `#ffffff` on Leave `#c8302c` | 5.36:1 |
+| Caption `#b8b8c0` on `#000` | 10.66:1 |
+| "needs you" `#1b1b1f` on `#f2b33d` | 9.23:1 |
+| Amber ring `#f2b33d` against `#000` | 11.29:1 |
+| Amber dot `#f2b33d` against the circle `#26272c` | 8.01:1 |
+| Focus ring `#ffffff` against `#000` (`.call-control:focus-visible`) | 21:1 |
+| Card text `#ffffff` / `#b8b8c0` on `#1c1d21` | 16.84:1 / 8.54:1 |
+| Select border `#7a7b84` against the card `#1c1d21` | 4.00:1 |
+| Chat panel close icon `--fg-muted` on `--bg` | 5.28:1 light, 5.32:1 dark |
+
+The resting circle against the black surface is 1.41:1 and is
+decoration: the icon on it (14.90:1) is what identifies the control.
+
+Measured targets at 390px: window buttons 44×44, bar controls 50–57 ×
+67 (circle plus caption, the whole column is the button). At 320px the
+bar wraps into two rows by group; no element leaves the viewport.
+
 ## Table markup
 
 Rows appended to a `<table>` with `appendChild` land in an anonymous row
@@ -488,6 +564,15 @@ likely-looking patterns: a glyph followed by trailing text, such as
   defensible on their own; together they are neither. Open — it is a
   choice about which language the interface speaks, not a defect with
   one right answer.
+- **The call screen does not keep the focus to itself.** It covers the
+  page as a fixed layer, but Tab past Leave continues into the page
+  underneath, which is still in the tab order. Open — it needs either
+  `inert` on the page while the full call view is open or a decision
+  that the call view is not modal.
+- **The call's breakpoints are its own.** The call section of
+  `styles.css` predates the single-breakpoint rule and still uses 800px
+  and 900px for the picture grid and the chat panel; the controls follow
+  721px. Open.
 - **Four different characters mean "no value"** in the settings dialog
   (en dash, em dash, `?`, and a dash for cost). Pick one.
 - **Cost shows four decimal places everywhere**, including on the total
