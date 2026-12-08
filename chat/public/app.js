@@ -6057,7 +6057,7 @@
   }
 
   // chat/src/call.js
-  function createCallController({ sendSignal, fetchIce, onChange, loadBlur, loadNoise, quality: initialQuality }) {
+  function createCallController({ sendSignal, fetchIce, onChange, onEvent, loadBlur, loadNoise, quality: initialQuality }) {
     let quality = cleanQuality(initialQuality);
     const tab = Math.random().toString(36).slice(2, 10);
     let me = null;
@@ -6088,6 +6088,7 @@
     const key = (member, t4) => `${member}:${t4}`;
     const myKey = () => key(me, tab);
     const changed = () => onChange?.(state());
+    const happened = (name, detail = {}) => onEvent?.(name, detail);
     function state() {
       for (const [k3, o3] of others) if (Date.now() - o3.seen > 9e4) others.delete(k3);
       return {
@@ -6240,6 +6241,7 @@
           if (joined) send(from, { kind: "here", toTab: data.tab });
           return;
         case "join":
+          if (joined && !others.has(k3) && !peers.has(k3)) happened("peer-joined", { member: from });
           others.set(k3, { member: from, seen: Date.now() });
           if (joined) {
             send(from, { kind: "here", toTab: data.tab });
@@ -6265,6 +6267,7 @@
           changed();
           return;
         case "transcribing":
+          if (joined && Boolean(data.on) !== transcribing.has(k3)) happened("transcribing", { on: Boolean(data.on), member: from });
           if (data.on) transcribing.set(k3, from);
           else transcribing.delete(k3);
           changed();
@@ -6275,6 +6278,7 @@
           changed();
           return;
         case "leave":
+          if (joined && (others.has(k3) || peers.has(k3))) happened("peer-left", { member: from });
           others.delete(k3);
           clearTimeout(waitingFor.get(k3));
           waitingFor.delete(k3);
@@ -6374,6 +6378,7 @@
         blurFailed = false;
         send("*", { kind: "join" });
         changed();
+        happened("joined");
       },
       // Sends the screen to everyone in the call on the second video channel;
       // the camera keeps running.
@@ -6428,6 +6433,7 @@
         local = null;
         joined = false;
         changed();
+        happened("left");
       },
       // A phone stops the microphone while the app is in the background and does
       // not always start it again: get a new one and put it on every connection.
@@ -6466,6 +6472,7 @@
         for (const track of local?.getAudioTracks() || []) track.enabled = micOn;
         if (rawMic) rawMic.enabled = micOn;
         changed();
+        happened("mic", { on: micOn });
       },
       toggleCam() {
         camOn = !camOn;
@@ -6631,6 +6638,67 @@
       element: el
     };
     return field;
+  }
+
+  // chat/src/call-sounds.js
+  var SOUNDS = {
+    start: [{ f: 523.25, at: 0, d: 0.14 }, { f: 783.99, at: 0.12, d: 0.24 }],
+    end: [{ f: 783.99, at: 0, d: 0.14 }, { f: 587.33, at: 0.12, d: 0.14 }, { f: 392, at: 0.24, d: 0.3 }],
+    peerJoin: [{ f: 659.25, at: 0, d: 0.12 }, { f: 880, at: 0.1, d: 0.2 }],
+    peerLeave: [{ f: 659.25, at: 0, d: 0.12 }, { f: 493.88, at: 0.1, d: 0.2 }],
+    mute: [{ f: 392, at: 0, d: 0.1 }, { f: 293.66, at: 0.08, d: 0.14 }],
+    unmute: [{ f: 440, at: 0, d: 0.1 }, { f: 587.33, at: 0.08, d: 0.14 }],
+    transcriptOn: [{ f: 880, at: 0, d: 0.09 }, { f: 880, at: 0.16, d: 0.09 }, { f: 1174.66, at: 0.32, d: 0.16 }],
+    transcriptOff: [{ f: 1174.66, at: 0, d: 0.09 }, { f: 880, at: 0.14, d: 0.09 }, { f: 659.25, at: 0.28, d: 0.2 }]
+  };
+  var SOUND_NAMES = Object.keys(SOUNDS);
+  var LEVEL = 0.09;
+  var REPEAT_MS = 250;
+  function createCallSounds({ makeContext = () => new (globalThis.AudioContext || globalThis.webkitAudioContext)(), enabled = () => true, now = () => Date.now() } = {}) {
+    let context = null;
+    const lastPlayed = /* @__PURE__ */ new Map();
+    function audio() {
+      if (!context) context = makeContext();
+      if (context.state === "suspended") context.resume?.();
+      return context;
+    }
+    return {
+      // Called from a click (joining the call): a browser lets audio start
+      // only after a gesture, and later events then play without one.
+      prime() {
+        try {
+          audio();
+        } catch {
+        }
+      },
+      play(name) {
+        if (!enabled() || !SOUNDS[name]) return false;
+        const t4 = now();
+        if (t4 - (lastPlayed.get(name) ?? -Infinity) < REPEAT_MS) return false;
+        lastPlayed.set(name, t4);
+        try {
+          const ctx = audio();
+          const start = ctx.currentTime + 0.02;
+          for (const note of SOUNDS[name]) {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = "sine";
+            osc.frequency.value = note.f;
+            const from = start + note.at;
+            gain.gain.setValueAtTime(1e-4, from);
+            gain.gain.exponentialRampToValueAtTime(LEVEL, from + 0.012);
+            gain.gain.exponentialRampToValueAtTime(1e-4, from + note.d);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(from);
+            osc.stop(from + note.d + 0.03);
+          }
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    };
   }
 
   // chat/src/transcribe.js
@@ -8095,6 +8163,7 @@
   }
   async function startOrJoinRoomCall(channelId) {
     if (call.state().joined) return;
+    callSounds.prime();
     const starting = !call.state().runningWithout;
     try {
       await call.join();
@@ -10355,10 +10424,17 @@
         callBlurPreference.set(on);
         call.setBlur(on);
       });
+      const sounds = toggle("Call sounds", (on) => {
+        callSoundsPreference.set(on);
+        if (on) {
+          callSounds.prime();
+          callSounds.play("unmute");
+        }
+      });
       const hint = document.createElement("small");
       hint.className = "call-settings__hint";
       hint.textContent = "Everyone in the call is sent your picture separately: higher quality uses more of your upload.";
-      panel.append(title, video.label, sound.label, noise.label, blur.label, hint);
+      panel.append(title, video.label, sound.label, noise.label, blur.label, sounds.label, hint);
       panel.addEventListener("keydown", (event) => {
         if (event.key !== "Escape") return;
         event.stopPropagation();
@@ -10366,7 +10442,7 @@
         callFocusWanted = "settings";
         renderCall(call.state());
       });
-      Object.assign(panel, { videoSelect: video.select, soundSelect: sound.select, noise, blur });
+      Object.assign(panel, { videoSelect: video.select, soundSelect: sound.select, noise, blur, sounds });
       callSettingsEl = panel;
     }
     const p3 = callSettingsEl;
@@ -10381,6 +10457,7 @@
     };
     showToggle(p3.noise, state.canFilterNoise, state.noiseOn, state.noiseBusy, state.noiseFailed);
     showToggle(p3.blur, state.canBlur, state.blurOn, state.blurBusy, state.blurFailed);
+    showToggle(p3.sounds, true, callSoundsPreference.get(), false, false);
     return p3;
   }
   var callChatOpen = false;
@@ -10646,8 +10723,16 @@
     const pipAvailable = Boolean(window.documentPictureInPicture) || Boolean(pipVideo && (document.pictureInPictureEnabled || pipVideo.webkitSupportsPresentationMode?.("picture-in-picture")));
     const spacer = document.createElement("span");
     spacer.className = "call-topbar__spacer";
+    const writing = transcriber.state().running ? "this device" : state.transcribedBy.map(roomMemberName).join(", ");
+    let recordingBadge = null;
+    if (writing) {
+      recordingBadge = document.createElement("span");
+      recordingBadge.className = "call-topbar__badge";
+      recordingBadge.setAttribute("role", "status");
+      recordingBadge.textContent = `Transcript running (${writing})`;
+    }
     if (inPop) {
-      topbar.append(callControl({ key: "back", icon: "back", label: "Back to the page", caption: "Back to page", onClick: () => callPopWindow?.close() }));
+      topbar.append(callControl({ key: "back", icon: "back", label: "Back to the page", caption: "Back to page", onClick: () => callPopWindow?.close() }), ...recordingBadge ? [recordingBadge] : []);
     } else {
       topbar.append(
         callControl({ key: "minimize", icon: "minimize", label: "Minimize", onClick: () => {
@@ -10655,6 +10740,7 @@
           callFocusWanted = "expand";
           renderCall(call.state());
         } }),
+        ...recordingBadge ? [recordingBadge] : [],
         spacer,
         callControl({ key: "popout", icon: "popout", label: "Pop out", onClick: () => openCallPopout() }),
         ...pipAvailable ? [callControl({ key: "pip", icon: "pip", label: "Small window", onClick: () => openCallWindow() })] : []
@@ -11176,6 +11262,7 @@ ${source}`;
       return;
     }
     call.announceTranscribing(true);
+    callSounds.play("transcriptOn");
     renderCall(call.state());
   }
   (function offerLostTranscript(tries = 0) {
@@ -11201,6 +11288,7 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
   })();
   async function finishTranscript() {
     call.announceTranscribing(false);
+    callSounds.play("transcriptOff");
     const result = await transcriber.stop();
     if (!result) return;
     const { title, content } = transcriptArtifact(result);
@@ -11261,6 +11349,23 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
       }
     }
   };
+  var callSoundsPreference = {
+    get() {
+      try {
+        return localStorage.getItem("callSounds") !== "0";
+      } catch {
+        return true;
+      }
+    },
+    set(on) {
+      try {
+        localStorage.setItem("callSounds", on ? "1" : "0");
+      } catch {
+      }
+    }
+  };
+  var callSounds = createCallSounds({ enabled: () => callSoundsPreference.get() });
+  var CALL_SOUND_FOR = { joined: "start", left: "end", "peer-joined": "peerJoin", "peer-left": "peerLeave" };
   var callQualityPreference = {
     get() {
       try {
@@ -11283,6 +11388,10 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
     },
     fetchIce: () => fetch("api/ice").then((r3) => r3.json()),
     onChange: renderCall,
+    onEvent: (name, detail) => {
+      const sound = name === "mic" ? detail.on ? "unmute" : "mute" : name === "transcribing" ? detail.on ? "transcriptOn" : "transcriptOff" : CALL_SOUND_FOR[name];
+      if (sound) callSounds.play(sound);
+    },
     loadBlur: canBlurBackground ? loadBackgroundBlur : void 0,
     loadNoise: canFilterNoise ? loadNoiseFilter : void 0
   });

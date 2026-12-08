@@ -26,6 +26,7 @@ import { applyHideActivity, readHideActivity, writeHideActivity } from './hide-a
 import { createCallController } from './call.js';
 import { AUDIO_PRESETS, VIDEO_PRESETS, cleanQuality } from './call-quality.js';
 import { plainTextField } from './plain-field.js';
+import { createCallSounds } from './call-sounds.js';
 import { createTranscriber, transcriptArtifact, saveTranscriptBackup, loadTranscriptBackup, clearTranscriptBackup } from './transcribe.js';
 import { createWakeListener } from './wake-word.js';
 
@@ -1500,6 +1501,7 @@ function videoButtonEl(channelId) {
 
 async function startOrJoinRoomCall(channelId) {
   if (call.state().joined) return;
+  callSounds.prime(); // a click: the browser lets sounds start from here on
   const starting = !call.state().runningWithout;
   try {
     await call.join();
@@ -4576,10 +4578,14 @@ function callSettingsPanel(state) {
       callBlurPreference.set(on);
       call.setBlur(on);
     });
+    const sounds = toggle('Call sounds', (on) => {
+      callSoundsPreference.set(on);
+      if (on) { callSounds.prime(); callSounds.play('unmute'); }
+    });
     const hint = document.createElement('small');
     hint.className = 'call-settings__hint';
     hint.textContent = 'Everyone in the call is sent your picture separately: higher quality uses more of your upload.';
-    panel.append(title, video.label, sound.label, noise.label, blur.label, hint);
+    panel.append(title, video.label, sound.label, noise.label, blur.label, sounds.label, hint);
     // Escape closes the panel and returns to its button, as everywhere else.
     panel.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape') return;
@@ -4588,7 +4594,7 @@ function callSettingsPanel(state) {
       callFocusWanted = 'settings';
       renderCall(call.state());
     });
-    Object.assign(panel, { videoSelect: video.select, soundSelect: sound.select, noise, blur });
+    Object.assign(panel, { videoSelect: video.select, soundSelect: sound.select, noise, blur, sounds });
     callSettingsEl = panel;
   }
   const p = callSettingsEl;
@@ -4603,6 +4609,7 @@ function callSettingsPanel(state) {
   };
   showToggle(p.noise, state.canFilterNoise, state.noiseOn, state.noiseBusy, state.noiseFailed);
   showToggle(p.blur, state.canBlur, state.blurOn, state.blurBusy, state.blurFailed);
+  showToggle(p.sounds, true, callSoundsPreference.get(), false, false);
   return p;
 }
 
@@ -4890,11 +4897,22 @@ function renderCall(state) {
     || Boolean(pipVideo && (document.pictureInPictureEnabled || pipVideo.webkitSupportsPresentationMode?.('picture-in-picture')));
   const spacer = document.createElement('span');
   spacer.className = 'call-topbar__spacer';
+  // While a transcript is written, by this device or another one in the call,
+  // everybody can see it, at any time, not only in the status line below.
+  const writing = transcriber.state().running ? 'this device' : state.transcribedBy.map(roomMemberName).join(', ');
+  let recordingBadge = null;
+  if (writing) {
+    recordingBadge = document.createElement('span');
+    recordingBadge.className = 'call-topbar__badge';
+    recordingBadge.setAttribute('role', 'status');
+    recordingBadge.textContent = `Transcript running (${writing})`;
+  }
   if (inPop) {
-    topbar.append(callControl({ key: 'back', icon: 'back', label: 'Back to the page', caption: 'Back to page', onClick: () => callPopWindow?.close() }));
+    topbar.append(callControl({ key: 'back', icon: 'back', label: 'Back to the page', caption: 'Back to page', onClick: () => callPopWindow?.close() }), ...(recordingBadge ? [recordingBadge] : []));
   } else {
     topbar.append(
       callControl({ key: 'minimize', icon: 'minimize', label: 'Minimize', onClick: () => { callMinimized = true; callFocusWanted = 'expand'; renderCall(call.state()); } }),
+      ...(recordingBadge ? [recordingBadge] : []),
       spacer,
       callControl({ key: 'popout', icon: 'popout', label: 'Pop out', onClick: () => openCallPopout() }),
       ...(pipAvailable ? [callControl({ key: 'pip', icon: 'pip', label: 'Small window', onClick: () => openCallWindow() })] : []),
@@ -5480,6 +5498,7 @@ async function toggleTranscript() {
     return;
   }
   call.announceTranscribing(true);
+  callSounds.play('transcriptOn');
   renderCall(call.state());
 }
 
@@ -5503,6 +5522,7 @@ async function toggleTranscript() {
 // Posts the transcript to the team room and tells the call it ended.
 async function finishTranscript() {
   call.announceTranscribing(false);
+  callSounds.play('transcriptOff');
   const result = await transcriber.stop();
   if (!result) return;
   const { title, content } = transcriptArtifact(result);
@@ -5563,6 +5583,19 @@ const callNoisePreference = {
   },
 };
 
+// Sounds in a call (joining, leaving, muting, a transcript): on unless the
+// person switched them off, kept per browser.
+const callSoundsPreference = {
+  get() {
+    try { return localStorage.getItem('callSounds') !== '0'; } catch { return true; }
+  },
+  set(on) {
+    try { localStorage.setItem('callSounds', on ? '1' : '0'); } catch { /* not remembered */ }
+  },
+};
+const callSounds = createCallSounds({ enabled: () => callSoundsPreference.get() });
+const CALL_SOUND_FOR = { joined: 'start', left: 'end', 'peer-joined': 'peerJoin', 'peer-left': 'peerLeave' };
+
 // Video and sound quality of a call: the person's choice, kept per browser.
 const callQualityPreference = {
   get() {
@@ -5580,6 +5613,12 @@ const call = createCallController({
   },
   fetchIce: () => fetch('api/ice').then((r) => r.json()),
   onChange: renderCall,
+  onEvent: (name, detail) => {
+    const sound = name === 'mic' ? (detail.on ? 'unmute' : 'mute')
+      : name === 'transcribing' ? (detail.on ? 'transcriptOn' : 'transcriptOff')
+      : CALL_SOUND_FOR[name];
+    if (sound) callSounds.play(sound);
+  },
   loadBlur: canBlurBackground ? loadBackgroundBlur : undefined,
   loadNoise: canFilterNoise ? loadNoiseFilter : undefined,
 });
