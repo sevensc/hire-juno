@@ -9502,6 +9502,7 @@
         if (permission.requestId !== update.requestId) continue;
         channelPendingPermission.delete(key2);
         if (activeChannelId) renderChannelMessages();
+        if (call.state().joined) renderCall(call.state());
       }
       return;
     }
@@ -9616,11 +9617,13 @@
         }
         case "permission_request":
           channelPendingPermission.set(channelKey(colleagueId2, channelId), { channelId, ...update });
+          if (call.state().joined && !callChatOpen) renderCall(call.state());
           break;
         default:
           return;
       }
       if (channelId === activeChannelId) renderChannelMessages();
+      refreshCallChat();
       return;
     }
     const { colleagueId, sessionId } = update;
@@ -10198,6 +10201,8 @@
     const id = callChatId();
     const youId = channelsById.get(id)?.room?.you?.id || null;
     const items = (channelMessages.get(id) || []).filter((item) => !item.pending).slice(-60);
+    const liveReplies = [...channelStreaming].filter(([, partial]) => partial.channelId === id && partial.text).map(([colleagueId, partial]) => ({ colleagueId, text: partial.text }));
+    const permissions = [...channelPendingPermission.values()].filter((p3) => p3.channelId === id);
     R(
       m2`<${S}>
       ${items.map((item, i3) => {
@@ -10219,12 +10224,29 @@
           roomYouId=${youId}
         />`;
       })}
+      ${liveReplies.map(({ colleagueId, text: text2 }) => m2`<${StreamingRow}
+        key=${`live-${colleagueId}`}
+        role="colleague"
+        colleague=${colleaguesById.get(colleagueId)}
+        nameTag=${colleaguesById.get(colleagueId)?.name || colleagueId}
+        text=${text2}
+      />`)}
       ${typingLine(roomTypingNames(id)) ? m2`<div class="typing-indicator" role="status">${typingLine(roomTypingNames(id))}</div>` : null}
+      ${permissions.map((permission) => m2`<${PermissionCard}
+        key=${channelKey(permission.colleagueId, permission.channelId)}
+        permission=${permission}
+        colleagueId=${permission.colleagueId}
+        isChannel=${true}
+      />`)}
     <//>`,
       callChatEl.list
     );
     if (callChatEl.stick) callChatEl.list.scrollTop = callChatEl.list.scrollHeight;
     return callChatEl;
+  }
+  function callChatWaitsForYou() {
+    const id = callChatId();
+    return [...channelPendingPermission.values()].some((p3) => p3.channelId === id);
   }
   function refreshCallChat() {
     if (callChatOpen && callChatEl?.isConnected && callChatId()) callChatPanel();
@@ -10389,7 +10411,7 @@
         callQualityOpen = !callQualityOpen;
         renderCall(call.state());
       }),
-      ...callChatId() ? [control(callChatOpen ? "Hide chat" : `Chat${callChatUnread ? ` (${callChatUnread})` : ""}`, true, () => {
+      ...callChatId() ? [control(callChatOpen ? "Hide chat" : `Chat${callChatUnread ? ` (${callChatUnread})` : ""}${callChatWaitsForYou() ? " \xB7 needs you" : ""}`, true, () => {
         callChatOpen = !callChatOpen;
         if (callChatOpen) callChatUnread = 0;
         renderCall(call.state());
@@ -10978,6 +11000,7 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
     if (isChannel) {
       channelPendingPermission.delete(key);
       renderChannelMessages();
+      if (call.state().joined) renderCall(call.state());
     } else {
       pendingPermission.delete(key);
       renderMessages();
@@ -10991,8 +11014,10 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
     const setConfirming = (on) => {
       if (on) confirmingAllowAll.add(permission.requestId);
       else confirmingAllowAll.delete(permission.requestId);
-      if (isChannel) renderChannelMessages();
-      else renderMessages();
+      if (isChannel) {
+        renderChannelMessages();
+        refreshCallChat();
+      } else renderMessages();
     };
     const name = colleaguesById.get(key.split("::")[0])?.name || "She";
     const where = isChannel ? "this channel" : "this chat";

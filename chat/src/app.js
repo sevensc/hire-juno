@@ -3516,6 +3516,7 @@ const handleSocketMessage = (event) => {
       if (permission.requestId !== update.requestId) continue;
       channelPendingPermission.delete(key);
       if (activeChannelId) renderChannelMessages();
+      if (call.state().joined) renderCall(call.state());
     }
     return;
   }
@@ -3686,11 +3687,14 @@ const handleSocketMessage = (event) => {
       }
       case 'permission_request':
         channelPendingPermission.set(channelKey(colleagueId, channelId), { channelId, ...update });
+        // The chat button of a running call says somebody is waiting.
+        if (call.state().joined && !callChatOpen) renderCall(call.state());
         break;
       default:
         return;
     }
     if (channelId === activeChannelId) renderChannelMessages();
+    refreshCallChat();
     return;
   }
 
@@ -4407,6 +4411,14 @@ function callChatPanel() {
   const id = callChatId();
   const youId = channelsById.get(id)?.room?.you?.id || null;
   const items = (channelMessages.get(id) || []).filter((item) => !item.pending).slice(-60);
+  // What the channel view shows while a colleague works: her reply as it
+  // arrives, and a question she is waiting on (a tool she may not use yet).
+  // Without them a colleague that needs an answer looks like one that is
+  // only typing.
+  const liveReplies = [...channelStreaming]
+    .filter(([, partial]) => partial.channelId === id && partial.text)
+    .map(([colleagueId, partial]) => ({ colleagueId, text: partial.text }));
+  const permissions = [...channelPendingPermission.values()].filter((p) => p.channelId === id);
   render(
     html`<${Fragment}>
       ${items.map((item, i) => {
@@ -4428,12 +4440,31 @@ function callChatPanel() {
           roomYouId=${youId}
         />`;
       })}
+      ${liveReplies.map(({ colleagueId, text }) => html`<${StreamingRow}
+        key=${`live-${colleagueId}`}
+        role="colleague"
+        colleague=${colleaguesById.get(colleagueId)}
+        nameTag=${colleaguesById.get(colleagueId)?.name || colleagueId}
+        text=${text}
+      />`)}
       ${typingLine(roomTypingNames(id)) ? html`<div class="typing-indicator" role="status">${typingLine(roomTypingNames(id))}</div>` : null}
+      ${permissions.map((permission) => html`<${PermissionCard}
+        key=${channelKey(permission.colleagueId, permission.channelId)}
+        permission=${permission}
+        colleagueId=${permission.colleagueId}
+        isChannel=${true}
+      />`)}
     <//>`,
     callChatEl.list,
   );
   if (callChatEl.stick) callChatEl.list.scrollTop = callChatEl.list.scrollHeight;
   return callChatEl;
+}
+
+// A colleague in the room is waiting for this person's answer (a permission card).
+function callChatWaitsForYou() {
+  const id = callChatId();
+  return [...channelPendingPermission.values()].some((p) => p.channelId === id);
 }
 
 // The open chat panel draws again (a message, someone writing); nothing else in the call moves.
@@ -4614,7 +4645,7 @@ function renderCall(state) {
       : []),
     control('Quality', !callQualityOpen, () => { callQualityOpen = !callQualityOpen; renderCall(call.state()); }),
     ...(callChatId()
-      ? [control(callChatOpen ? 'Hide chat' : `Chat${callChatUnread ? ` (${callChatUnread})` : ''}`, true, () => {
+      ? [control(callChatOpen ? 'Hide chat' : `Chat${callChatUnread ? ` (${callChatUnread})` : ''}${callChatWaitsForYou() ? ' · needs you' : ''}`, true, () => {
           callChatOpen = !callChatOpen;
           if (callChatOpen) callChatUnread = 0;
           renderCall(call.state());
@@ -5271,6 +5302,7 @@ function respondToPermission(key, requestId, allow, isChannel) {
   if (isChannel) {
     channelPendingPermission.delete(key);
     renderChannelMessages();
+    if (call.state().joined) renderCall(call.state());
   } else {
     pendingPermission.delete(key);
     renderMessages();
@@ -5301,8 +5333,10 @@ function PermissionCard({ permission, colleagueId, isChannel }) {
   const setConfirming = (on) => {
     if (on) confirmingAllowAll.add(permission.requestId);
     else confirmingAllowAll.delete(permission.requestId);
-    if (isChannel) renderChannelMessages();
-    else renderMessages();
+    if (isChannel) {
+      renderChannelMessages();
+      refreshCallChat();
+    } else renderMessages();
   };
   const name = colleaguesById.get(key.split('::')[0])?.name || 'She';
   const where = isChannel ? 'this channel' : 'this chat';
