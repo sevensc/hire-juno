@@ -74,7 +74,7 @@ import { connectRoom } from './roomClient.js';
 import { reactionHint } from './reactions.js';
 import { createPusher } from './pushNotify.js';
 import { turnIceServers } from './turn.js';
-import { ROOM_CHANNEL_ID, TEAM_NOTIFY_MODES, excerptOf, mentionsPerson, replyNote, roomContextLines, roomMentions, roomRow, shouldNotify } from './room.js';
+import { ROOM_CHANNEL_ID, TEAM_NOTIFY_MODES, TRANSCRIPT_READER, excerptOf, mentionsPerson, replyNote, roomContextLines, roomMentions, roomRow, shouldNotify, transcriptPrompt, transcriptWorthReading, unreadMentions } from './room.js';
 
 // One colleague can now have several independent, parallel
 // conversations running at once (e.g. one session per topic) — each is its own adapter
@@ -188,6 +188,8 @@ const CONTENT_TYPES = {
   // The speech model runtime for call transcripts (vendor/transformers, vendor/ort).
   '.mjs': 'text/javascript',
   '.wasm': 'application/wasm',
+  // The background blur's person model (vendor/mediapipe).
+  '.tflite': 'application/octet-stream',
   // Only for the two fixed files in VENDOR_FILES below.
   '.svg': 'image/svg+xml',
 };
@@ -236,7 +238,7 @@ function serveStatic(route, res, token, teamName, req) {
   // module ships — a chat message is never a path, but staying
   // deliberate here costs nothing.
   const ext = '.' + file.split('.').pop();
-  const runtimeFile = /^vendor\/(transformers|ort)\/[A-Za-z0-9._-]+$/.test(file);
+  const runtimeFile = /^vendor\/(transformers|ort|mediapipe|rnnoise)\/[A-Za-z0-9._-]+$/.test(file);
   if (!CONTENT_TYPES[ext] || file.includes('..') || (file.includes('/') && !VENDOR_FILES.has(file) && !runtimeFile)) {
     res.writeHead(404).end('Not found.');
     return;
@@ -1384,7 +1386,21 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
     // not in this instance's store. A colleague answers there only when
     // this instance's own person @mentions her, and then on this person's
     // Claude account; her reply goes to the room labelled as hers.
-    const roomState = { enabled: Boolean(socketPath && room), connected: false, you: null, members: [], messages: [], questions: [] };
+    const roomState = { enabled: Boolean(socketPath && room), connected: false, you: null, members: [], messages: [], questions: [], readUpTo: 0, receipts: [] };
+    // What the tabs need about reading: who read this person's messages (only
+    // about their own), and the messages addressed to them they have not read.
+    const roomReadInfo = () => {
+      const open = unreadMentions(roomState.messages, roomState.readUpTo, roomState.you);
+      return { receipts: roomState.receipts, unreadMentions: open.count, firstUnreadMention: open.firstId };
+    };
+    let lastUnreadSent = '';
+    const broadcastRoomUnread = () => {
+      const { unreadMentions: count, firstUnreadMention } = roomReadInfo();
+      const key = `${count}:${firstUnreadMention}`;
+      if (key === lastUnreadSent) return;
+      lastUnreadSent = key;
+      broadcast({ type: 'room_unread', unreadMentions: count, firstUnreadMention });
+    };
     // This person's choice of which team room messages notify them, kept in
     // ~/.hire-juno like the other per-person settings of a socket server.
     const teamNotifyFile = joinPath(homedir(), '.hire-juno', 'team-notifications.json');
@@ -1399,7 +1415,7 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
       id: ROOM_CHANNEL_ID,
       name: 'team',
       memberIds: readRoster(targetDir).map((c) => c.id),
-      room: { connected: roomState.connected, members: roomState.members, you: roomState.you, notify: teamNotify },
+      room: { connected: roomState.connected, members: roomState.members, you: roomState.you, notify: teamNotify, readUpTo: roomState.readUpTo, ...roomReadInfo() },
     });
     const broadcastRoomMessage = (message) => {
       const known = new Set(readRoster(targetDir).map((c) => c.id));
@@ -1416,19 +1432,42 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
       ? connectRoom({
           socketPath: room.socketPath,
           tokenFile: room.tokenFile,
-          onWelcome: ({ you, members, messages, questions = [] }) => {
+          onWelcome: ({ you, members, messages, questions = [], readUpTo = 0, receipts = [] }) => {
             roomState.questions = questions;
+            roomState.readUpTo = readUpTo;
+            roomState.receipts = receipts;
             broadcast({ type: 'open_questions', questions });
             roomState.you = you;
             roomState.members = members;
             roomState.messages = messages;
             // `synced`: the room's history is here now, tabs can load it.
-            broadcast({ type: 'room_state', connected: true, members, you, synced: true });
+            lastUnreadSent = '';
+            broadcast({ type: 'room_state', connected: true, members, you, synced: true, readUpTo, ...roomReadInfo() });
           },
           onMessage: (message) => {
             roomState.messages.push(message);
             if (roomState.messages.length > 500) roomState.messages.splice(0, roomState.messages.length - 500);
             broadcastRoomMessage(message);
+            broadcastRoomUnread();
+          },
+          // A document of the room (and its card) was deleted, by anybody.
+          onArtifactDeleted: ({ id, messageIds = [] }) => {
+            roomState.messages = roomState.messages.filter((m) => !messageIds.includes(m.id));
+            broadcast({ type: 'room_artifact_deleted', id, messageIds });
+            broadcastRoomUnread();
+          },
+          // Somebody read further in what this person wrote.
+          onReceipt: ({ reader, upTo, at }) => {
+            const known = roomState.receipts.find((r) => r.reader.id === reader.id);
+            if (known) Object.assign(known, { upTo: Math.max(known.upTo, upTo), at });
+            else roomState.receipts.push({ reader, upTo, at });
+            broadcast({ type: 'room_receipt', reader, upTo, at });
+          },
+          // This person's own cursor moved (read in a tab, here or on another device).
+          onCursor: (upTo) => {
+            roomState.readUpTo = Math.max(roomState.readUpTo, upTo);
+            broadcast({ type: 'room_cursor', upTo: roomState.readUpTo });
+            broadcastRoomUnread();
           },
           onSignal: (from, data) => broadcast({ type: 'call_signal', from, data }),
           onReactions: (messageId, reactions) => {
@@ -1474,6 +1513,78 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
     setTimeout(checkFinishedWorktrees, 60 * 1000).unref?.();
     setInterval(checkFinishedWorktrees, 5 * 60 * 1000).unref?.();
 
+    // One turn of a colleague in the room, on this person's account; her
+    // reply goes to the room labelled as hers.
+    const runRoomTurn = async (colleagueId, prompt, attachments = []) => {
+      if (handovers.has(adapterKey(colleagueId, DEFAULT_SESSION_ID))) return;
+      const colleague = readRoster(targetDir).find((c) => c.id === colleagueId);
+      const adapter = adapterFor(colleagueId, ROOM_CHANNEL_ID);
+      if (!adapter || !colleague) return;
+      const key = adapterKey(colleagueId, ROOM_CHANNEL_ID);
+      let answered = false;
+      let failed = false;
+      adapter.onUpdate = (update) => {
+        if (update.type === 'limit_notice') {
+          broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, ...takeLimitNotice(update) });
+          return;
+        }
+        if (update.type === 'message') {
+          // A turn can end with an empty text (only tool calls, or stopped early): that is no answer.
+          if (!String(update.text || '').trim()) return;
+          answered = true;
+          roomConnection.post(update.text, { id: colleague.id, name: colleague.name });
+          return;
+        }
+        if (update.type.startsWith('subagent_') || update.type === 'message_read') return;
+        recordStats(colleagueStats, key, update);
+        rememberStats(key, update);
+        broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, ...update });
+      };
+      adapter.onPermissionRequest = (request) => {
+        const via = permissions.decide(key, request.toolName);
+        if (via) return Promise.resolve({ allow: true, via });
+        return new Promise((resolve) => {
+          const requestId = randomUUID();
+          const asked = { channelId: ROOM_CHANNEL_ID, colleagueId, type: 'permission_request', requestId, ...request };
+          pendingPermissions.set(requestId, { resolve, asked });
+          broadcast(asked);
+        });
+      };
+      broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'channel_typing', active: true });
+      // The turn runs here, so only this person's chat knows she is writing;
+      // the others hear it through the room (nothing stored), renewed while
+      // she works so a lost "done" does not leave it standing.
+      const tellRoom = (active) => roomConnection?.signal('*', { kind: 'agent_typing', tab: 'typing', agent: { id: colleague.id, name: colleague.name }, active });
+      tellRoom(true);
+      const renew = setInterval(() => tellRoom(true), 20000);
+      try {
+        await adapter.sendMessage(prompt, attachments);
+      } catch (err) {
+        // The turn failed: said in the room, not left as a colleague who only started typing.
+        failed = true;
+        broadcast({ channelId: ROOM_CHANNEL_ID, type: 'channel_message', senderId: 'system', text: `${colleague.name} could not answer: ${err.message}` });
+      } finally {
+        // A turn that ends without any reply (its process was stopped, say)
+        // looks like a colleague who typed and went quiet: said in the room.
+        if (!answered && !failed) {
+          broadcast({ channelId: ROOM_CHANNEL_ID, type: 'channel_message', senderId: 'system', text: `${colleague.name} stopped without an answer.` });
+        }
+        clearInterval(renew);
+        tellRoom(false);
+        broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'channel_typing', active: false });
+      }
+    };
+
+    // A call transcript has just been posted: the wiki curator reads it, says
+    // what is worth keeping and asks before she does anything.
+    const handleTranscript = (title, content) => {
+      if (!transcriptWorthReading(content)) return;
+      const curator = readRoster(targetDir).find((c) => c.id === TRANSCRIPT_READER);
+      if (!curator) return;
+      const people = roomState.members.map((m) => m.name).join(', ');
+      runRoomTurn(curator.id, transcriptPrompt({ operator: OPERATOR_NAME, people, title, content })).catch(() => {});
+    };
+
     // The person's own message in the room: posted there (it comes back as
     // the room's echo, which is what the tabs show), then every colleague it
     // @mentions answers from this instance.
@@ -1482,7 +1593,9 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
     // instead. `reaction`: a quick reaction key (see reactions.js).
     // `attachments`: pictures as the browser sends them ({ name, mimeType,
     // data }); the room keeps them, mentioned colleagues get them too.
-    const postToRoom = async (text, { replyTo = null, reaction = null, attachments = [] } = {}) => {
+    // `callContext`: for a request spoken in a call, the last minutes of the
+    // transcript; it goes to the colleague with the request and is not stored.
+    const postToRoom = async (text, { replyTo = null, reaction = null, attachments = [], callContext = '' } = {}) => {
       // Waits for the room's echo: the person's message reaches the tabs
       // before a colleague starts typing, else it would look like it was
       // written during her answer (and be shown below it, as waiting).
@@ -1497,34 +1610,6 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
       if (replyColleague && roster.some((c) => c.id === replyColleague) && !targets.includes(replyColleague)) targets.push(replyColleague);
       const hint = reactionHint(reaction);
       for (const colleagueId of targets) {
-        if (handovers.has(adapterKey(colleagueId, DEFAULT_SESSION_ID))) continue;
-        const colleague = roster.find((c) => c.id === colleagueId);
-        const adapter = adapterFor(colleagueId, ROOM_CHANNEL_ID);
-        if (!adapter || !colleague) continue;
-        const key = adapterKey(colleagueId, ROOM_CHANNEL_ID);
-        adapter.onUpdate = (update) => {
-          if (update.type === 'limit_notice') {
-            broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, ...takeLimitNotice(update) });
-            return;
-          }
-          if (update.type === 'message') {
-            roomConnection.post(update.text, { id: colleague.id, name: colleague.name });
-            return;
-          }
-          if (update.type.startsWith('subagent_') || update.type === 'message_read') return;
-          recordStats(colleagueStats, key, update);
-          rememberStats(key, update);
-          broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, ...update });
-        };
-        adapter.onPermissionRequest = (request) => {
-          const via = permissions.decide(key, request.toolName);
-          if (via) return Promise.resolve({ allow: true, via });
-          return new Promise((resolve) => {
-            const requestId = randomUUID();
-            pendingPermissions.set(requestId, { resolve });
-            broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'permission_request', requestId, ...request });
-          });
-        };
         const people = roomState.members.map((m) => m.name).join(', ');
         const context = roomContextLines(roomState.messages.slice(-12, -1));
         const prompt =
@@ -1532,14 +1617,12 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
           `${OPERATOR_NAME} mentioned you; your reply is posted to the room for everyone. ` +
           `Only answer what you were asked.]\n` +
           (context ? `${context}\n` : '') +
+          (callContext
+            ? `[The request below was spoken in a video call and written down by speech recognition, so wording may be off. The last minutes of the call:\n${callContext}]\n`
+            : '') +
           `[Team room] ${OPERATOR_NAME}${answered ? replyNote({ ...answered, excerpt: excerptOf(answered.text) }) : ''}: ${text}` +
           (hint ? `\n[${hint}]` : '');
-        broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'channel_typing', active: true });
-        try {
-          await adapter.sendMessage(prompt, attachments);
-        } finally {
-          broadcast({ channelId: ROOM_CHANNEL_ID, colleagueId, type: 'channel_typing', active: false });
-        }
+        await runRoomTurn(colleagueId, prompt, attachments);
       }
     };
 
@@ -1582,6 +1665,9 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
             turns.push({ colleagueId, sessionId, thinking, text, trail, waiting });
           }
           ws.send(JSON.stringify({ type: 'live_state', turns }));
+          // A colleague may be waiting for an answer that was asked before
+          // this tab was there (a reload, a second device): it is asked again.
+          for (const { asked } of pendingPermissions.values()) if (asked) ws.send(JSON.stringify(asked));
         };
         sendLiveState();
 
@@ -1726,8 +1812,9 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
             }
             return new Promise((resolve) => {
               const requestId = randomUUID();
-              pendingPermissions.set(requestId, { resolve });
-              broadcast({ colleagueId, sessionId, type: 'permission_request', requestId, ...request });
+              const asked = { colleagueId, sessionId, type: 'permission_request', requestId, ...request };
+              pendingPermissions.set(requestId, { resolve, asked });
+              broadcast(asked);
             });
           };
         };
@@ -1885,8 +1972,9 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
               if (via) return Promise.resolve({ allow: true, via });
               return new Promise((resolve) => {
                 const requestId = randomUUID();
-                pendingPermissions.set(requestId, { resolve });
-                broadcast({ channelId, colleagueId, type: 'permission_request', requestId, ...request });
+                const asked = { channelId, colleagueId, type: 'permission_request', requestId, ...request };
+                pendingPermissions.set(requestId, { resolve, asked });
+                broadcast(asked);
               });
             };
 
@@ -2021,6 +2109,7 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
           if (payload.type === 'room_artifact') {
             if (roomConnection && typeof payload.title === 'string' && typeof payload.content === 'string') {
               roomConnection.postArtifact(payload.kind, payload.title, payload.content);
+              if (payload.kind === 'transcript') handleTranscript(payload.title, payload.content);
             }
             return;
           }
@@ -2039,6 +2128,17 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
                 }
               }
             }
+            return;
+          }
+
+          if (payload.type === 'room_artifact_delete') {
+            if (roomConnection && Number.isInteger(payload.id)) roomConnection.deleteArtifact(payload.id);
+            return;
+          }
+
+          // A tab of this person has had the room messages up to `upTo` in view.
+          if (payload.type === 'room_read') {
+            if (roomConnection && Number.isInteger(payload.upTo) && payload.upTo > roomState.readUpTo) roomConnection.read(payload.upTo);
             return;
           }
 
@@ -2622,7 +2722,8 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
             const attachments = (Array.isArray(payload.attachments) ? payload.attachments : [])
               .filter((a) => a && ATTACHMENT_MIME_TYPES.includes(a.mimeType) && typeof a.data === 'string')
               .map((a) => ({ name: typeof a.name === 'string' ? a.name : 'image', mimeType: a.mimeType, data: a.data }));
-            if (text || attachments.length) await postToRoom(text, { replyTo, reaction: payload.reaction, attachments });
+            const callContext = typeof payload.callContext === 'string' ? payload.callContext.slice(-4000) : '';
+            if (text || attachments.length) await postToRoom(text, { replyTo, reaction: payload.reaction, attachments, callContext });
             return;
           }
 

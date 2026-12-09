@@ -87,14 +87,26 @@ export function mentionsPerson(text, name) {
 // member this chat belongs to.
 export const TEAM_NOTIFY_MODES = ['all', 'mentions', 'people', 'mine'];
 
+// Whether a room message is addressed to this person: @name, a reply to one
+// of their messages, or a quote of them.
+export function addressesYou(message, you) {
+  const quoted = String(message.text || '').match(/^> \*\*(.+?):\*\*/);
+  const repliesToYou = Boolean(message.replyTo && !message.replyTo.agent && message.replyTo.memberId === you?.id);
+  return mentionsPerson(message.text, you?.name) || repliesToYou || Boolean(quoted && quoted[1].toLowerCase() === String(you?.name || '').toLowerCase());
+}
+
+// Messages addressed to this person that they have not read yet (newer than
+// their read cursor, not their own): { count, firstId }.
+export function unreadMentions(messages, readUpTo, you) {
+  const open = (messages || []).filter((m) => m.id > (readUpTo || 0) && !(m.memberId === you?.id && !m.agent) && addressesYou(m, you));
+  return { count: open.length, firstId: open.length ? open[0].id : null };
+}
+
 export function shouldNotify(mode, message, you) {
   if (!message || message.memberId === you?.id && !message.agent) return false; // own messages
   switch (mode) {
-    case 'mentions': {
-      const quoted = String(message.text || '').match(/^> \*\*(.+?):\*\*/);
-      const repliesToYou = Boolean(message.replyTo && !message.replyTo.agent && message.replyTo.memberId === you?.id);
-      return mentionsPerson(message.text, you?.name) || repliesToYou || Boolean(quoted && quoted[1].toLowerCase() === String(you?.name || '').toLowerCase());
-    }
+    case 'mentions':
+      return addressesYou(message, you);
     case 'people':
       return !message.agent;
     case 'mine':
@@ -115,4 +127,36 @@ export function roomContextLines(messages) {
   return messages
     .map((m) => `[Team room] ${m.agent ? `${m.agent.name} (for ${m.memberName})` : m.memberName}${replyNote(m.replyTo)}: ${m.text}`)
     .join('\n');
+}
+
+// The colleague who reads a call transcript as soon as one is posted.
+export const TRANSCRIPT_READER = process.env.HIRE_JUNO_TRANSCRIPT_READER || 'curator';
+const TRANSCRIPT_MAX_CHARS = 40000;
+
+// A transcript with at least five lines of speech (the header, the speaker
+// lines and "Nothing was recognised." do not count).
+export function transcriptWorthReading(content) {
+  const speech = String(content || '').split('\n').filter((line) => {
+    const t = line.trim();
+    return t && !t.startsWith('#') && !t.startsWith('Speakers:') && !/^\*\*.+\*\* \(.+\)$/.test(t) && t !== 'Nothing was recognised.';
+  });
+  return speech.length >= 5;
+}
+
+// What the curator is told: read it, say what belongs in the wiki, change
+// nothing yet, ask first.
+export function transcriptPrompt({ operator, people, title, content }) {
+  const text = String(content);
+  const cut = text.length > TRANSCRIPT_MAX_CHARS;
+  return (
+    `[Team room — the shared group chat of the people here (${people}), not a private chat. ` +
+    `${operator} has just ended a video call and its transcript was posted to the room; ` +
+    `speech recognition wrote it, so wording and names may be off. Nobody asked you anything: ` +
+    `read the transcript and answer in the room, in German, briefly: what in it belongs in the wiki ` +
+    `(decisions, facts, changes, contradictions with what the wiki says), as a short list. ` +
+    `Change nothing yet. End your message with exactly this question: "Soll ich mich darum kümmern?" ` +
+    `Only after a yes do you add it to the wiki.]\n\n` +
+    `${title}\n\n${cut ? text.slice(0, TRANSCRIPT_MAX_CHARS) : text}` +
+    (cut ? `\n\n[The transcript is cut here, the rest is not shown to you.]` : '')
+  );
 }

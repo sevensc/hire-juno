@@ -127,6 +127,9 @@ export function openRoomStore(dbPath) {
     'INSERT INTO room_artifacts (member_id, member_name, kind, title, content, created_at) VALUES (?, ?, ?, ?, ?, ?)'
   );
   const artifactById = db.prepare('SELECT * FROM room_artifacts WHERE id = ?');
+  const artifactMessages = db.prepare('SELECT id, artifact FROM room_messages WHERE artifact IS NOT NULL');
+  const dropMessage = db.prepare('DELETE FROM room_messages WHERE id = ?');
+  const dropArtifact = db.prepare('DELETE FROM room_artifacts WHERE id = ?');
   // Open questions of the team: what someone marked with ❓, until someone
   // marks it as done.
   db.exec(`CREATE TABLE IF NOT EXISTS room_questions (
@@ -160,6 +163,21 @@ export function openRoomStore(dbPath) {
   );
   const dropReaction = db.prepare('DELETE FROM room_reactions WHERE message_id = ? AND member_id = ?');
   const messageById = db.prepare('SELECT * FROM room_messages WHERE id = ?');
+  // How far each member has read: the newest message they have had in view
+  // (a cursor, only ever forward). Who read which message is derived from it.
+  db.exec(`CREATE TABLE IF NOT EXISTS room_reads (
+    member_id TEXT PRIMARY KEY,
+    up_to INTEGER NOT NULL,
+    at TEXT NOT NULL
+  )`);
+  const readRow = db.prepare('SELECT up_to FROM room_reads WHERE member_id = ?');
+  const allReads = db.prepare('SELECT member_id, up_to, at FROM room_reads');
+  const putRead = db.prepare(
+    'INSERT INTO room_reads (member_id, up_to, at) VALUES (?, ?, ?) ' +
+      'ON CONFLICT (member_id) DO UPDATE SET up_to = excluded.up_to, at = excluded.at WHERE excluded.up_to > room_reads.up_to'
+  );
+  const newestId = db.prepare('SELECT MAX(id) AS id FROM room_messages');
+  const newestOf = db.prepare('SELECT MAX(id) AS id FROM room_messages WHERE member_id = ? AND id <= ?');
   // [{ emoji, members: [{ id, name }] }], in the order each emoji first came.
   const reactionsFor = (messageId) => {
     const groups = [];
@@ -226,6 +244,47 @@ export function openRoomStore(dbPath) {
       else putReaction.run(messageId, member.id, member.name, emoji, new Date().toISOString());
       return reactionsFor(messageId);
     },
+    // This member has read up to message `upTo` (not beyond the newest one,
+    // never backwards). Returns { before, after }.
+    markRead(memberId, upTo) {
+      const before = readRow.get(memberId)?.up_to ?? 0;
+      const clamped = Math.min(upTo, newestId.get().id ?? 0);
+      if (clamped > before) putRead.run(memberId, clamped, new Date().toISOString());
+      return { before, after: Math.max(before, clamped) };
+    },
+    readUpTo(memberId) {
+      return readRow.get(memberId)?.up_to ?? 0;
+    },
+    // What `authorId` may know about who read their messages: for each other
+    // reader, the newest message *of the author's own* that reader has
+    // reached (nothing about the reader's progress in other people's
+    // messages).
+    receiptsFor(authorId, names) {
+      const out = [];
+      for (const row of allReads.all()) {
+        if (row.member_id === authorId || !names.has(row.member_id)) continue;
+        const upTo = newestOf.get(authorId, row.up_to).id;
+        if (upTo != null) out.push({ reader: { id: row.member_id, name: names.get(row.member_id) }, upTo, at: row.at });
+      }
+      return out;
+    },
+    // The newest message of `authorId` among those up to `cursor`, or null.
+    ownUpTo(authorId, cursor) {
+      return newestOf.get(authorId, cursor).id ?? null;
+    },
+    // Removes one document and the room message that shows it (its card).
+    // Returns the ids of the messages removed, or null if there is no such
+    // document.
+    deleteArtifact(id) {
+      if (!artifactById.get(id)) return null;
+      const messageIds = artifactMessages.all().filter((r) => { try { return JSON.parse(r.artifact).id === id; } catch { return false; } }).map((r) => r.id);
+      for (const mid of messageIds) {
+        dropMessage.run(mid);
+        db.prepare('DELETE FROM room_reactions WHERE message_id = ?').run(mid);
+      }
+      dropArtifact.run(id);
+      return messageIds;
+    },
     attachment(id) {
       const row = attachmentById.get(id);
       return row ? { id: row.id, name: row.name, mimeType: row.mime_type, data: row.data } : null;
@@ -245,7 +304,7 @@ export function openRoomStore(dbPath) {
       finishQuestion.run(new Date().toISOString(), member.name, id);
     },
     clear() {
-      db.exec('DELETE FROM room_messages; DELETE FROM room_artifacts; DELETE FROM room_attachments; DELETE FROM room_reactions;');
+      db.exec('DELETE FROM room_messages; DELETE FROM room_artifacts; DELETE FROM room_attachments; DELETE FROM room_reactions; DELETE FROM room_reads;');
     },
     artifact(id) {
       const row = artifactById.get(id);
@@ -331,7 +390,26 @@ export async function runRoomServer({ socketPath, dbPath, membersFile }) {
         members: members.map(({ id, name }) => ({ id, name })),
         messages: store.recent(),
         questions: store.questions(),
+        readUpTo: store.readUpTo(member.id),
+        receipts: store.receiptsFor(member.id, new Map(members.map((m) => [m.id, m.name]))),
       });
+      // Moves this member's read cursor and tells whom it concerns: their
+      // own connections (the cursor), and every other member whose own
+      // messages are now read further (a receipt, only about their messages).
+      const advance = (upTo) => {
+        const { before, after } = store.markRead(member.id, upTo);
+        if (after === before) return;
+        for (const client of clients) {
+          if (client.member.id === member.id) {
+            send(client, { type: 'cursor', upTo: after });
+            continue;
+          }
+          const now = store.ownUpTo(client.member.id, after);
+          if (now != null && now !== store.ownUpTo(client.member.id, before)) {
+            send(client, { type: 'receipt', reader: { id: member.id, name: member.name }, upTo: now, at: new Date().toISOString() });
+          }
+        }
+      };
       ws.on('message', (raw) => {
         let payload;
         try {
@@ -386,6 +464,18 @@ export async function runRoomServer({ socketPath, dbPath, membersFile }) {
           for (const client of clients) send(client, { type: 'questions', questions });
           return;
         }
+        // Deletes one document (a call transcript, say) and its card, for
+        // everyone. By hand, by any member.
+        if (payload.type === 'artifact_delete') {
+          const messageIds = Number.isInteger(payload.id) ? store.deleteArtifact(payload.id) : null;
+          if (!messageIds) return;
+          for (const client of clients) send(client, { type: 'artifact_deleted', id: payload.id, messageIds, by: member.id });
+          return;
+        }
+        if (payload.type === 'read') {
+          if (Number.isInteger(payload.upTo) && payload.upTo > 0) advance(payload.upTo);
+          return;
+        }
         if (payload.type === 'react') {
           const emoji = cleanEmoji(payload.emoji);
           if (!emoji || !Number.isInteger(payload.messageId)) return;
@@ -425,6 +515,9 @@ export async function runRoomServer({ socketPath, dbPath, membersFile }) {
         const replyTo = Number.isInteger(payload.replyTo) ? payload.replyTo : null;
         const message = store.append({ member, agent, text, attachments, replyTo });
         for (const client of clients) send(client, { type: 'message', message, ref: client === ws ? payload.ref : undefined });
+        // Someone who writes has read what came before (not when a colleague
+        // posts through their chat).
+        if (!agent) advance(message.id);
       });
     });
   });

@@ -22,9 +22,13 @@ import { pickConversationToRestore, recallOpenConversation, rememberOpenConversa
 import { buildIssueUrl } from './issue-link.js';
 import { limitNoticeText } from './limit-notice.js';
 import { applyTheme, readThemePreference, writeThemePreference } from './theme.js';
+import { applyHideActivity, readHideActivity, writeHideActivity } from './hide-activity.js';
 import { createCallController } from './call.js';
+import { AUDIO_PRESETS, VIDEO_PRESETS, cleanQuality } from './call-quality.js';
 import { plainTextField } from './plain-field.js';
-import { createTranscriber, transcriptArtifact } from './transcribe.js';
+import { createCallSounds } from './call-sounds.js';
+import { createTranscriber, transcriptArtifact, saveTranscriptBackup, loadTranscriptBackup, clearTranscriptBackup } from './transcribe.js';
+import { createWakeListener } from './wake-word.js';
 
 const paneEl = document.getElementById('pane');
 const paneHeaderEl = document.getElementById('pane-header');
@@ -61,6 +65,18 @@ const settingsNotifyRowEl = document.getElementById('settings-notify-row');
   themeChoiceEl.addEventListener('change', (event) => {
     applyTheme(writeThemePreference(event.target.value));
     redrawDiagrams();
+  });
+}
+// Hide what colleagues are doing (settings dialog): the <head> already set the
+// class before the first paint; this syncs the checkbox and applies a change
+// on the spot. See hide-activity.js.
+{
+  const input = document.getElementById('hide-activity-input');
+  input.checked = applyHideActivity(readHideActivity());
+  input.addEventListener('change', () => {
+    applyHideActivity(writeHideActivity(input.checked));
+    // The list stays where it is; the rows only get shorter or longer.
+    if (isNearBottom()) scrollMessagesToBottom();
   });
 }
 const usageLimitsEl = document.getElementById('usage-limits');
@@ -268,7 +284,9 @@ function saveDraft() {
 // would silently reset it back to the stale placeholder.
 let BASE_TITLE = document.title;
 function refreshUnreadTitle() {
-  document.title = unreadConversations.size > 0 ? `(${unreadConversations.size}) ${BASE_TITLE}` : BASE_TITLE;
+  const addressed = unreadMentionCount();
+  const mark = addressed ? `(@${addressed}) ` : unreadConversations.size > 0 ? `(${unreadConversations.size}) ` : '';
+  document.title = `${mark}${BASE_TITLE}`;
 }
 const channelsById = new Map(); // channelId -> {id, name, memberIds}
 // A quiet 'Usage at 90 %' in the pane header, per conversation key; gone one
@@ -282,6 +300,15 @@ const channelMessages = new Map(); // channelId -> [{senderId, text, kind?}] —
 // wrapped up), so these are keyed by colleagueId and carry their own
 // channelId to filter against whichever channel is on screen.
 const channelTyping = new Map(); // colleagueId -> channelId
+// People writing in the team room right now: member id -> when it runs out.
+// Told by the other person's chat through the room's signal path (nothing is
+// stored), renewed every few seconds while they type.
+const peopleTyping = new Map();
+const PERSON_TYPING_MS = 5000;
+// Colleagues writing on somebody else's chat: id -> { name, until }.
+const remoteAgentTyping = new Map();
+const AGENT_TYPING_MS = 45000;
+let lastTypingSentAt = 0;
 const channelStreaming = new Map(); // colleagueId -> {channelId, text}
 const channelThinkingStreaming = new Map(); // colleagueId -> {channelId, text}
 // colleagueId -> [{kind: 'tool_use'|'thinking', ...}] — a channel turn's
@@ -1474,6 +1501,7 @@ function videoButtonEl(channelId) {
 
 async function startOrJoinRoomCall(channelId) {
   if (call.state().joined) return;
+  callSounds.prime(); // a click: the browser lets sounds start from here on
   const starting = !call.state().runningWithout;
   try {
     await call.join();
@@ -1481,6 +1509,8 @@ async function startOrJoinRoomCall(channelId) {
     window.alert(`Could not start the camera or microphone: ${err.message}`);
     return;
   }
+  if (callBlurPreference.get()) call.setBlur(true);
+  if (callNoisePreference.get()) call.setNoiseFilter(true);
   if (starting) {
     socket.send(JSON.stringify({ type: 'channel_message', channelId, text: 'Started a video call. Tap the camera in #team to join.', attachments: [] }));
   }
@@ -3347,6 +3377,14 @@ const handleSocketMessage = (event) => {
   }
 
   if (update.type === 'call_signal') {
+    if (update.data?.kind === 'typing') {
+      noteTypingPerson(update.from);
+      return;
+    }
+    if (update.data?.kind === 'agent_typing' && update.data.agent?.id) {
+      noteTypingAgent(update.data.agent, Boolean(update.data.active));
+      return;
+    }
     call.onSignal(update.from, update.data);
     return;
   }
@@ -3373,9 +3411,62 @@ const handleSocketMessage = (event) => {
     return;
   }
 
+  if (update.type === 'room_artifact_deleted') {
+    for (const [channelId, list] of channelMessages) {
+      const kept = list.filter((m) => !(m.roomId != null && (update.messageIds || []).includes(m.roomId)));
+      if (kept.length !== list.length) channelMessages.set(channelId, kept);
+    }
+    if (!artifactViewerEl.hidden && artifactViewerEl.dataset.artifactId === String(update.id)) closeArtifact();
+    if (activeChannelId && channelsById.get(activeChannelId)?.room) renderChannelMessages();
+    refreshCallChat();
+    return;
+  }
+
+  if (update.type === 'room_receipt') {
+    const room = roomChannelOf()?.room;
+    if (room) {
+      const known = (room.receipts ||= []).find((r) => r.reader.id === update.reader.id);
+      if (known) Object.assign(known, { upTo: Math.max(known.upTo, update.upTo), at: update.at });
+      else room.receipts.push({ reader: update.reader, upTo: update.upTo, at: update.at });
+      if (activeChannelId === roomChannelOf().id) renderChannelMessages();
+      refreshCallChat();
+    }
+    return;
+  }
+
+  if (update.type === 'room_cursor') {
+    roomReadSent = Math.max(roomReadSent, update.upTo);
+    return;
+  }
+
+  if (update.type === 'room_unread') {
+    const room = roomChannelOf()?.room;
+    if (room) {
+      room.unreadMentions = update.unreadMentions;
+      room.firstUnreadMention = update.firstUnreadMention;
+      renderSidebar();
+      refreshUnreadTitle();
+      updateUnreadMentionBar();
+      if (call.state().joined) renderCall(call.state());
+    }
+    return;
+  }
+
   if (update.type === 'room_state') {
     for (const channel of channelsById.values()) {
-      if (channel.room) channel.room = { connected: update.connected, members: update.members || channel.room.members, you: update.you || channel.room.you };
+      if (!channel.room) continue;
+      channel.room = {
+        ...channel.room,
+        connected: update.connected,
+        members: update.members || channel.room.members,
+        you: update.you || channel.room.you,
+        ...(update.synced ? { receipts: update.receipts || [], unreadMentions: update.unreadMentions || 0, firstUnreadMention: update.firstUnreadMention ?? null } : {}),
+      };
+    }
+    if (update.synced) {
+      roomReadSent = update.readUpTo || 0;
+      renderSidebar();
+      refreshUnreadTitle();
     }
     if (activeChannelId && channelsById.get(activeChannelId)?.room) {
       renderPaneHeader();
@@ -3482,6 +3573,7 @@ const handleSocketMessage = (event) => {
       if (permission.requestId !== update.requestId) continue;
       channelPendingPermission.delete(key);
       if (activeChannelId) renderChannelMessages();
+      if (call.state().joined) renderCall(call.state());
     }
     return;
   }
@@ -3507,6 +3599,10 @@ const handleSocketMessage = (event) => {
     // channel-specific rendering needed. Only ever set for a colleague's
     // own reply: 'you' and 'system' senders never had anything queued
     // under their id.
+    if (awaitingTranscriptEcho && update.artifact && update.senderId === 'you' && update.text === awaitingTranscriptEcho) {
+      awaitingTranscriptEcho = null;
+      clearTranscriptBackup();
+    }
     const trail = channelPendingTrail.get(update.senderId) || [];
     if (channelThinkingStreaming.has(update.senderId)) {
       trail.push({ kind: 'thinking', text: channelThinkingStreaming.get(update.senderId).text });
@@ -3562,6 +3658,13 @@ const handleSocketMessage = (event) => {
     }
     // Your own message (it comes back from the server): the list goes down to it.
     if (update.channelId === activeChannelId) renderChannelMessages({ forceScrollToBottom: update.senderId === 'you' });
+    // Her answer ends the "typing…" the others saw for her.
+    if ((update.senderId?.startsWith('human:') && peopleTyping.delete(update.senderId.slice(6))) | remoteAgentTyping.delete(update.senderId)) typingChanged();
+    // The chat next to a running call shows it too; closed, it counts it.
+    if (call.state().joined && update.channelId === callChatId()) {
+      if (!callChatOpen && update.senderId !== 'you' && update.senderId !== 'system') callChatUnread += 1;
+      renderCall(call.state());
+    }
     return;
   }
 
@@ -3607,6 +3710,7 @@ const handleSocketMessage = (event) => {
         else channelTyping.delete(colleagueId);
         if (!update.active) settleChannelIfIdle(channelId);
         renderSidebar(); // channel row's typing indicator — needed even when this channel isn't the open one
+        refreshCallChat();
         break;
       case 'delta':
         channelStreaming.set(colleagueId, {
@@ -3644,11 +3748,14 @@ const handleSocketMessage = (event) => {
       }
       case 'permission_request':
         channelPendingPermission.set(channelKey(colleagueId, channelId), { channelId, ...update });
+        // The chat button of a running call says somebody is waiting.
+        if (call.state().joined && !callChatOpen) renderCall(call.state());
         break;
       default:
         return;
     }
     if (channelId === activeChannelId) renderChannelMessages();
+    refreshCallChat();
     return;
   }
 
@@ -4011,6 +4118,8 @@ const callVideos = new Map(); // participant key -> <video>
 let callSpotlight = null; // participant key shown big, picked by a click
 let callMinimized = false; // the call as a small window in the corner
 let callPipWindow = null; // the call in its own always-on-top window (Document Picture-in-Picture)
+let callPopWindow = null; // the call in a window of its own, like a pop-out in other call apps
+let callPopRoot = null; // the element in that window that holds the call
 
 function roomMemberName(memberId) {
   for (const channel of channelsById.values()) {
@@ -4031,6 +4140,15 @@ function callTile(keyName, stream, label, { mirrored = false, muted = false, scr
     video.setAttribute('playsinline', '');
     const caption = document.createElement('figcaption');
     tile.append(video, caption);
+    // The picture's real size next to the name: a stretched picture can then
+    // be told from a picture that arrives that way.
+    const showSize = () => {
+      const size = video.videoWidth ? ` · ${video.videoWidth}×${video.videoHeight}` : '';
+      caption.textContent = `${tile.dataset.label || ''}${size}`;
+    };
+    video.addEventListener('loadedmetadata', showSize);
+    video.addEventListener('resize', showSize);
+    tile.showSize = showSize;
     callVideos.set(keyName, tile);
   }
   const video = tile.querySelector('video');
@@ -4045,7 +4163,8 @@ function callTile(keyName, stream, label, { mirrored = false, muted = false, scr
   // A shared screen is shown whole, not cropped to fill the tile.
   video.classList.toggle('call-tile__video--screen', screen);
   if (stream && video.srcObject !== stream) video.srcObject = stream;
-  tile.querySelector('figcaption').textContent = label;
+  tile.dataset.label = label;
+  tile.showSize();
   return tile;
 }
 
@@ -4080,6 +4199,44 @@ async function togglePictureInPicture() {
 // The small window with everyone in it: Chromium browsers can put any
 // part of a page in an always-on-top window (Document Picture-in-Picture);
 // elsewhere only one video can float, the main one.
+// The whole call, with every button, in an ordinary browser window that can
+// be moved and resized (any browser); the page keeps showing the chat.
+function openCallPopout() {
+  if (callPopWindow && !callPopWindow.closed) { callPopWindow.focus(); return; }
+  const win = window.open('', 'hire-juno-call', 'popup=yes,width=1000,height=680');
+  if (!win) {
+    callPopupBlocked = true;
+    renderCall(call.state());
+    return;
+  }
+  callPopupBlocked = false;
+  callPipWindow?.close();
+  win.document.title = 'Call';
+  win.document.body.style.margin = '0';
+  for (const node of document.querySelectorAll('link[rel="stylesheet"], style')) {
+    const copy = node.cloneNode(true);
+    if (copy.tagName === 'LINK') copy.href = node.href;
+    win.document.head.appendChild(copy);
+  }
+  const theme = document.documentElement.getAttribute('data-theme');
+  if (theme) win.document.documentElement.setAttribute('data-theme', theme);
+  const root = win.document.createElement('div');
+  root.id = 'call-overlay';
+  win.document.body.appendChild(root);
+  callPopWindow = win;
+  callPopRoot = root;
+  // Closing the window brings the call back into the page.
+  win.addEventListener('pagehide', () => {
+    if (callPopWindow !== win) return;
+    callPopWindow = null;
+    callPopRoot = null;
+    renderCall(call.state());
+  });
+  renderCall(call.state());
+}
+window.addEventListener('pagehide', () => callPopWindow?.close());
+let callPopupBlocked = false;
+
 async function openCallWindow() {
   if (callPipWindow) return;
   if (!window.documentPictureInPicture) {
@@ -4154,12 +4311,448 @@ try {
   // the browser does not know this action
 }
 
+// Tells the others in the team room that this person is writing (at most
+// every three seconds); they show it for a few seconds.
+function announceTyping() {
+  const now = Date.now();
+  if (now - lastTypingSentAt < 3000 || socket.readyState !== WebSocket.OPEN) return;
+  lastTypingSentAt = now;
+  socket.send(JSON.stringify({ type: 'call_signal', to: '*', data: { kind: 'typing', tab: 'typing' } }));
+}
+
+function noteTypingPerson(memberId) {
+  const you = [...channelsById.values()].find((c) => c.room)?.room?.you?.id;
+  if (!memberId || memberId === you) return;
+  peopleTyping.set(memberId, Date.now() + PERSON_TYPING_MS);
+  typingChanged();
+  setTimeout(() => {
+    if ((peopleTyping.get(memberId) || 0) <= Date.now()) {
+      peopleTyping.delete(memberId);
+      typingChanged();
+    }
+  }, PERSON_TYPING_MS + 100);
+}
+
+function noteTypingAgent(agent, active) {
+  if (active) {
+    remoteAgentTyping.set(agent.id, { name: String(agent.name || agent.id), until: Date.now() + AGENT_TYPING_MS });
+    setTimeout(() => {
+      if ((remoteAgentTyping.get(agent.id)?.until || 0) <= Date.now()) {
+        remoteAgentTyping.delete(agent.id);
+        typingChanged();
+      }
+    }, AGENT_TYPING_MS + 100);
+  } else {
+    remoteAgentTyping.delete(agent.id);
+  }
+  typingChanged();
+}
+
+function typingChanged() {
+  refreshCallChat();
+  if (channelsById.get(activeChannelId)?.room) renderChannelMessages();
+}
+
+// Who is writing in the team room, as seen from another chat: people, and
+// colleagues that run on somebody else's chat (those running here are shown
+// by the channel view itself).
+function othersTypingNames() {
+  const now = Date.now();
+  const people = [...peopleTyping].filter(([, until]) => until > now).map(([id]) => roomMemberName(id));
+  const agents = [...remoteAgentTyping].filter(([id, a]) => a.until > now && !channelTyping.has(id)).map(([, a]) => a.name);
+  return [...people, ...agents];
+}
+
+// "Ana, Anton are typing…" for the call chat panel: all of them.
+function roomTypingNames(channelId) {
+  const colleagues = [...channelTyping].filter(([, ch]) => ch === channelId).map(([id]) => colleaguesById.get(id)?.name || id);
+  return [...othersTypingNames(), ...colleagues];
+}
+
+const typingLine = (names) => (names.length ? `${names.join(', ')} ${names.length > 1 ? 'are' : 'is'} typing…` : '');
+
+// --- Reading in the team room -----------------------------------------
+// The room keeps how far each person has read (a cursor). This tab says how
+// far *it* has had messages in view, only while it is shown and in the
+// foreground; the answer is who read this person's own messages, and how many
+// messages addressed to them are still unread.
+const roomChannelOf = () => [...channelsById.values()].find((c) => c.room) || null;
+let roomReadSent = 0;
+let roomReadTimer = null;
+
+// The newest room message that has (partly) been in view in `container`.
+function newestSeenIn(container) {
+  if (!container?.isConnected) return 0;
+  const box = container.getBoundingClientRect();
+  if (!box.height) return 0;
+  let newest = 0;
+  for (const el of container.querySelectorAll('[data-read-id]')) {
+    const r = el.getBoundingClientRect();
+    if (r.top < box.bottom - 8 && r.bottom > box.top + 8) newest = Math.max(newest, Number(el.dataset.readId) || 0);
+  }
+  return newest;
+}
+
+function roomSeenUpTo() {
+  const channel = roomChannelOf();
+  if (!channel) return 0;
+  const shown = (container) => container?.isConnected && container.ownerDocument.visibilityState === 'visible' && container.ownerDocument.hasFocus();
+  const { joined } = call.state();
+  let seen = 0;
+  // The room's own list is hidden behind a call shown full screen.
+  const paneVisible = activeChannelId === channel.id && (!joined || callMinimized || callPopWindow);
+  if (paneVisible && shown(messagesEl)) seen = newestSeenIn(messagesEl);
+  if (joined && callChatOpen && shown(callChatEl?.list)) seen = Math.max(seen, newestSeenIn(callChatEl.list));
+  return seen;
+}
+
+function scheduleRoomRead() {
+  if (roomReadTimer) return;
+  roomReadTimer = setTimeout(() => {
+    roomReadTimer = null;
+    const upTo = roomSeenUpTo();
+    if (upTo > roomReadSent && socket.readyState === WebSocket.OPEN) {
+      roomReadSent = upTo;
+      socket.send(JSON.stringify({ type: 'room_read', upTo }));
+    }
+  }, 400);
+}
+window.addEventListener('focus', scheduleRoomRead);
+document.addEventListener('visibilitychange', scheduleRoomRead);
+
+// Under a message this person wrote: who has read it, and whom it addressed
+// who has not yet. Only the writer sees this.
+function receiptLine(item) {
+  const room = roomChannelOf()?.room;
+  if (!room?.you || item.senderId !== 'you' || item.roomId == null) return null;
+  const others = (room.members || []).filter((m) => m.id !== room.you.id);
+  const readers = (room.receipts || []).filter((r) => r.upTo >= item.roomId).map((r) => r.reader.name);
+  const parts = [];
+  if (others.length && readers.length === others.length) parts.push('Read by everyone');
+  else if (readers.length) parts.push(`Read by ${readers.join(', ')}`);
+  const handles = new Set([...String(item.text || '').matchAll(/@([a-z][a-z0-9_-]*)/gi)].map((m) => m[1].toLowerCase()));
+  const waiting = others.filter((m) => handles.has(personHandle(m.name)) && !readers.includes(m.name)).map((m) => m.name);
+  if (waiting.length) parts.push(`Not read yet: ${waiting.join(', ')}`);
+  return parts.length ? parts.join(' · ') : null;
+}
+
+// Messages addressed to this person that they have not read: a count on the
+// room in the sidebar and in the page title, a button in the room to jump to
+// the first one, a mark on the call's chat button.
+const unreadMentionCount = () => roomChannelOf()?.room?.unreadMentions || 0;
+const unreadMentionBarEl = document.getElementById('unread-mention');
+function updateUnreadMentionBar() {
+  const room = roomChannelOf();
+  const count = unreadMentionCount();
+  const here = Boolean(room) && activeChannelId === room.id;
+  const first = here && count ? messagesEl.querySelector(`.message[data-room-id="${Number(room.room.firstUnreadMention)}"]`) : null;
+  const box = messagesEl.getBoundingClientRect();
+  const inView = first ? first.getBoundingClientRect().top < box.bottom - 8 : false;
+  unreadMentionBarEl.hidden = !(here && count && !inView);
+  unreadMentionBarEl.textContent = count === 1 ? 'Addressed to you, not read yet' : `${count} addressed to you, not read yet`;
+}
+unreadMentionBarEl.addEventListener('click', () => {
+  const id = roomChannelOf()?.room?.firstUnreadMention;
+  if (id != null) jumpToRoomMessage(id);
+});
+messagesEl.addEventListener('scroll', () => { scheduleRoomRead(); updateUnreadMentionBar(); }, { passive: true });
+
+// Icons of the call controls: stroked paths on a 24×24 grid like every
+// other icon of the app (see DESIGN.md, "Assets").
+const CALL_ICON_PATHS = {
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><line x1="12" y1="18" x2="12" y2="21"/>',
+  micOff: '<path d="M15 9.3V6a3 3 0 0 0-5.7-1.3"/><path d="M9 9v2a3 3 0 0 0 4.6 2.5"/><path d="M19 11a7 7 0 0 1-1.1 3.8"/><path d="M5 11a7 7 0 0 0 10.8 5.9"/><line x1="12" y1="18" x2="12" y2="21"/><line x1="3" y1="3" x2="21" y2="21"/>',
+  cam: '<rect x="2" y="6" width="14" height="12" rx="2"/><path d="M16 10l6-3v10l-6-3z"/>',
+  camOff: '<path d="M10.5 6H14a2 2 0 0 1 2 2v3.5l6-4.5v10"/><path d="M16 16v0a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h1"/><line x1="2" y1="2" x2="22" y2="22"/>',
+  share: '<rect x="2" y="4" width="20" height="13" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="12" y1="13.5" x2="12" y2="7.5"/><polyline points="9.5 10 12 7.5 14.5 10"/>',
+  transcript: '<rect x="3" y="5" width="18" height="14" rx="2"/><line x1="7" y1="10" x2="13" y2="10"/><line x1="15.5" y1="10" x2="17" y2="10"/><line x1="7" y1="14" x2="9" y2="14"/><line x1="11.5" y1="14" x2="17" y2="14"/>',
+  chat: '<path d="M4 4h16v12H8l-4 4V4z"/><line x1="8" y1="9" x2="16" y2="9"/><line x1="8" y1="13" x2="13" y2="13"/>',
+  settings: '<line x1="5" y1="4" x2="5" y2="20"/><circle cx="5" cy="9" r="2"/><line x1="12" y1="4" x2="12" y2="20"/><circle cx="12" cy="15" r="2"/><line x1="19" y1="4" x2="19" y2="20"/><circle cx="19" cy="7" r="2"/>',
+  leave: '<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><polyline points="10 17 5 12 10 7"/><line x1="5" y1="12" x2="15" y2="12"/>',
+  minimize: '<polyline points="6 9 12 15 18 9"/>',
+  popout: '<path d="M14 4h6v6"/><line x1="20" y1="4" x2="11" y2="13"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+  pip: '<rect x="2" y="4" width="20" height="16" rx="2"/><rect x="12" y="12" width="7" height="5" rx="1"/>',
+  back: '<polyline points="9 14 4 9 9 4"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>',
+  expand: '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',
+  close: '<line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/>',
+};
+const callIcon = (name) => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${CALL_ICON_PATHS[name]}</svg>`;
+
+// One control of the call. `key` stays the same while the label changes
+// (Mute/Unmute), so the redraw can give the focus back to the same control.
+// Tones: "muted" = something of yours is switched off, "on" = a feature or
+// panel is active, "leave" = ends the call, "attention" = waits for you.
+function callControl({ key, icon, label, caption = label, onClick, tone = '', iconOnly = false }) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = ['call-control', ...tone.split(' ').filter(Boolean).map((t) => `call-control--${t}`)].join(' ');
+  b.dataset.callControl = key;
+  b.setAttribute('aria-label', label);
+  if (iconOnly) b.title = label;
+  const iconBox = document.createElement('span');
+  iconBox.className = 'call-control__icon';
+  iconBox.innerHTML = callIcon(icon);
+  b.appendChild(iconBox);
+  if (!iconOnly) {
+    const text = document.createElement('span');
+    text.className = 'call-control__label';
+    text.textContent = caption;
+    b.appendChild(text);
+  }
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+// Which call control has the focus, in the page or in one of the call's own
+// windows; after a redraw the new control with the same key gets it back.
+let callFocusWanted = null;
+function focusedCallControl() {
+  for (const doc of [document, callPopWindow?.document, callPipWindow?.document]) {
+    const key = doc?.activeElement?.dataset?.callControl;
+    if (key) return key;
+  }
+  return null;
+}
+function restoreCallControlFocus(root, key) {
+  if (!root || !key) return;
+  root.querySelector(`[data-call-control="${key}"]`)?.focus();
+}
+
+// The settings of the call: picture size, voice bit rate, noise filter and
+// background blur. Chosen once per call or per device rather than during
+// it, so they live in one panel behind one button instead of in the bar.
+// One panel element, kept while the call view redraws so an open list is
+// not closed.
+let callSettingsOpen = false;
+let callSettingsEl = null;
+function callSettingsPanel(state) {
+  if (!callSettingsEl) {
+    const panel = document.createElement('section');
+    panel.className = 'call-settings';
+    panel.id = 'call-settings';
+    panel.setAttribute('aria-labelledby', 'call-settings-title');
+    const title = document.createElement('h2');
+    title.className = 'call-settings__title';
+    title.id = 'call-settings-title';
+    title.textContent = 'Audio and video';
+    const field = (labelText, presets, key) => {
+      const label = document.createElement('label');
+      label.className = 'call-settings__field';
+      const name = document.createElement('span');
+      name.textContent = labelText;
+      const select = document.createElement('select');
+      for (const [value, preset] of Object.entries(presets)) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = preset.label;
+        select.appendChild(option);
+      }
+      select.addEventListener('change', () => {
+        const next = { ...call.state().quality, [key]: select.value };
+        callQualityPreference.set(next);
+        call.setQuality(next);
+      });
+      label.append(name, select);
+      return { label, select };
+    };
+    const toggle = (labelText, onChange) => {
+      const label = document.createElement('label');
+      label.className = 'call-settings__toggle';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      const name = document.createElement('span');
+      name.textContent = labelText;
+      const note = document.createElement('small');
+      note.className = 'call-settings__note';
+      box.addEventListener('change', () => onChange(box.checked));
+      label.append(box, name, note);
+      return { label, box, note };
+    };
+    const video = field('Video quality', VIDEO_PRESETS, 'video');
+    const sound = field('Sound quality', AUDIO_PRESETS, 'audio');
+    const noise = toggle('Noise filter', (on) => {
+      callNoisePreference.set(on);
+      call.setNoiseFilter(on);
+    });
+    const blur = toggle('Blur background', (on) => {
+      callBlurPreference.set(on);
+      call.setBlur(on);
+    });
+    const sounds = toggle('Call sounds', (on) => {
+      callSoundsPreference.set(on);
+      if (on) { callSounds.prime(); callSounds.play('unmute'); }
+    });
+    const hint = document.createElement('small');
+    hint.className = 'call-settings__hint';
+    hint.textContent = 'Everyone in the call is sent your picture separately: higher quality uses more of your upload.';
+    panel.append(title, video.label, sound.label, noise.label, blur.label, sounds.label, hint);
+    // Escape closes the panel and returns to its button, as everywhere else.
+    panel.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') return;
+      event.stopPropagation();
+      callSettingsOpen = false;
+      callFocusWanted = 'settings';
+      renderCall(call.state());
+    });
+    Object.assign(panel, { videoSelect: video.select, soundSelect: sound.select, noise, blur, sounds });
+    callSettingsEl = panel;
+  }
+  const p = callSettingsEl;
+  p.videoSelect.value = state.quality.video;
+  p.soundSelect.value = state.quality.audio;
+  const showToggle = (t, available, on, busy, failed) => {
+    t.label.hidden = !available;
+    t.box.checked = on;
+    t.box.disabled = busy;
+    t.note.textContent = busy ? 'Loading…' : failed ? 'Could not start. Try again.' : '';
+    t.label.classList.toggle('call-settings__toggle--failed', Boolean(failed && !busy));
+  };
+  showToggle(p.noise, state.canFilterNoise, state.noiseOn, state.noiseBusy, state.noiseFailed);
+  showToggle(p.blur, state.canBlur, state.blurOn, state.blurBusy, state.blurFailed);
+  showToggle(p.sounds, true, callSoundsPreference.get(), false, false);
+  return p;
+}
+
+// The team chat next to the call, like the chat panel of other call apps: the
+// messages of #team and a box to write in. One panel element, moved between
+// the page and the pop-out window; the text typed into it stays.
+let callChatOpen = false;
+let callChatUnread = 0;
+let callChatEl = null;
+const callChatId = () => [...channelsById.values()].find((c) => c.room)?.id || null;
+
+function sendCallChat() {
+  const id = callChatId();
+  const ta = callChatEl?.ta;
+  const text = ta?.value.trim();
+  if (!id || !text || socket.readyState !== WebSocket.OPEN) return;
+  socket.send(JSON.stringify({ type: 'channel_message', channelId: id, text, attachments: [] }));
+  ta.value = '';
+}
+
+function callChatPanel() {
+  if (!callChatEl) {
+    const panel = document.createElement('aside');
+    panel.className = 'call-chat';
+    const head = document.createElement('div');
+    head.className = 'call-chat__head';
+    const title = document.createElement('span');
+    title.textContent = '#team';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'call-chat__close';
+    close.setAttribute('aria-label', 'Close chat');
+    close.title = 'Close chat';
+    close.innerHTML = callIcon('close');
+    close.addEventListener('click', () => {
+      callChatOpen = false;
+      callFocusWanted = 'chat';
+      renderCall(call.state());
+    });
+    head.append(title, close);
+    const list = document.createElement('div');
+    list.className = 'call-chat__list';
+    panel.stick = true;
+    list.addEventListener('scroll', () => { panel.stick = list.scrollHeight - list.scrollTop - list.clientHeight < 80; scheduleRoomRead(); });
+    const form = document.createElement('form');
+    form.className = 'call-chat__form';
+    const ta = document.createElement('textarea');
+    ta.rows = 2;
+    ta.placeholder = 'Message #team… (@name brings a colleague in)';
+    ta.addEventListener('input', announceTyping);
+    ta.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        sendCallChat();
+      }
+    });
+    const send = document.createElement('button');
+    send.type = 'submit';
+    send.textContent = 'Send';
+    form.append(ta, send);
+    form.addEventListener('submit', (event) => { event.preventDefault(); sendCallChat(); });
+    panel.append(head, list, form);
+    panel.list = list;
+    panel.ta = ta;
+    callChatEl = panel;
+  }
+  const id = callChatId();
+  const youId = channelsById.get(id)?.room?.you?.id || null;
+  const items = (channelMessages.get(id) || []).filter((item) => !item.pending).slice(-60);
+  // What the channel view shows while a colleague works: her reply as it
+  // arrives, and a question she is waiting on (a tool she may not use yet).
+  // Without them a colleague that needs an answer looks like one that is
+  // only typing.
+  const liveReplies = [...channelStreaming]
+    .filter(([, partial]) => partial.channelId === id && partial.text)
+    .map(([colleagueId, partial]) => ({ colleagueId, text: partial.text }));
+  const permissions = [...channelPendingPermission.values()].filter((p) => p.channelId === id);
+  render(
+    html`<${Fragment}>
+      ${items.map((item, i) => {
+        const isYou = item.senderId === 'you';
+        const isSystem = item.senderId === 'system';
+        const sender = isYou || isSystem
+          ? null
+          : colleaguesById.get(item.senderId) || (item.senderName ? { id: item.senderId, name: item.senderName, hasAvatar: false } : null);
+        return html`<${MessageRow}
+          key=${item.roomId ?? `i${i}`}
+          role=${isYou ? 'you' : isSystem ? 'system' : 'colleague'}
+          avatarColleague=${sender}
+          accent=${item.senderId.startsWith('human:') ? personColor(item.senderId) : null}
+          nameTag=${item.senderName || sender?.name || null}
+          item=${{ ...item, trail: undefined }}
+          toolText=${item.text}
+          onToggle=${() => {}}
+          onToggleTrailEntry=${() => {}}
+          roomYouId=${youId}
+          receipt=${receiptLine(item)}
+        />`;
+      })}
+      ${liveReplies.map(({ colleagueId, text }) => html`<${StreamingRow}
+        key=${`live-${colleagueId}`}
+        role="colleague"
+        colleague=${colleaguesById.get(colleagueId)}
+        nameTag=${colleaguesById.get(colleagueId)?.name || colleagueId}
+        text=${text}
+      />`)}
+      ${typingLine(roomTypingNames(id)) ? html`<div class="typing-indicator" role="status">${typingLine(roomTypingNames(id))}</div>` : null}
+      ${permissions.map((permission) => html`<${PermissionCard}
+        key=${channelKey(permission.colleagueId, permission.channelId)}
+        permission=${permission}
+        colleagueId=${permission.colleagueId}
+        isChannel=${true}
+      />`)}
+    <//>`,
+    callChatEl.list,
+  );
+  if (callChatEl.stick) callChatEl.list.scrollTop = callChatEl.list.scrollHeight;
+  scheduleRoomRead();
+  return callChatEl;
+}
+
+// A colleague in the room is waiting for this person's answer (a permission card).
+function callChatWaitsForYou() {
+  const id = callChatId();
+  return [...channelPendingPermission.values()].some((p) => p.channelId === id);
+}
+
+// The open chat panel draws again (a message, someone writing); nothing else in the call moves.
+function refreshCallChat() {
+  if (callChatOpen && callChatEl?.isConnected && callChatId()) callChatPanel();
+}
+
 function renderCall(state) {
   if (activeChannelId && channelsById.get(activeChannelId)?.room) renderPaneHeader();
   callOverlayEl.hidden = !state.joined;
   if (!state.joined) {
     callPipWindow?.close();
     callPipWindow = null;
+    callPopWindow?.close();
+    callPopWindow = null;
+    callPopRoot = null;
+    callChatOpen = false;
+    callChatUnread = 0;
     callOverlayEl.innerHTML = '';
     callVideos.clear();
     return;
@@ -4200,20 +4793,35 @@ function renderCall(state) {
   const sharing = state.peers.find((p) => p.sharing);
   const big = callSpotlight || (sharing ? screenTileKey(sharing) : null);
 
-  const control = (label, active, onClick, extra = '') => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = `call-control${active ? '' : ' call-control--off'}${extra}`;
-    b.textContent = label;
-    b.addEventListener('click', onClick);
-    return b;
-  };
+  const focusKey = callFocusWanted || focusedCallControl();
+  callFocusWanted = null;
   const leave = async () => {
     if (transcriber.state().running) await finishTranscript();
     callMinimized = false;
     callPipWindow?.close();
+    callPopWindow?.close();
     call.leave();
   };
+  const micControl = (iconOnly = false) => callControl({
+    key: 'mic',
+    icon: state.micOn ? 'mic' : 'micOff',
+    label: state.micOn ? 'Mute' : 'Unmute',
+    tone: state.micOn ? '' : 'muted',
+    onClick: () => call.toggleMic(),
+    iconOnly,
+  });
+  const camControl = (iconOnly = false) => callControl({
+    key: 'cam',
+    icon: state.camOn ? 'cam' : 'camOff',
+    label: state.camOn ? 'Camera off' : 'Camera on',
+    caption: state.camOn ? 'Stop video' : 'Start video',
+    tone: state.camOn ? '' : 'muted',
+    onClick: () => call.toggleCam(),
+    iconOnly,
+  });
+  const leaveControl = (iconOnly = false) => callControl({
+    key: 'leave', icon: 'leave', label: 'Leave', tone: 'leave', onClick: leave, iconOnly,
+  });
 
   const ts = transcriber.state();
   if (ts.running) {
@@ -4227,34 +4835,40 @@ function renderCall(state) {
 
   // In its own window: everyone there, the page stays free for the chat.
   if (callPipWindow) {
-    const back = () => callPipWindow?.close();
     const bar = document.createElement('div');
     bar.className = 'call-mini__bar';
     bar.append(
-      control('Back', true, back),
-      control(state.micOn ? 'Mute' : 'Unmute', state.micOn, () => call.toggleMic()),
-      control(state.camOn ? 'Cam off' : 'Cam on', state.camOn, () => call.toggleCam()),
-      control('Leave', true, leave, ' call-control--leave'),
+      callControl({ key: 'back', icon: 'back', label: 'Back to the page', onClick: () => callPipWindow?.close(), iconOnly: true }),
+      micControl(true),
+      camControl(true),
+      leaveControl(true),
     );
     callPipWindow.document.body.replaceChildren(compactCallStage(tiles, mainKey, () => {}), bar);
     callOverlayEl.hidden = true;
     callOverlayEl.replaceChildren();
+    restoreCallControlFocus(callPipWindow.document.body, focusKey);
     resumeCallVideos(tiles);
     return;
   }
 
   // Minimized: one small window in the corner, the chat stays usable.
-  callOverlayEl.classList.toggle('call-overlay--mini', callMinimized);
-  if (callMinimized) {
-    const expand = () => { callMinimized = false; renderCall(call.state()); };
+  const inPop = Boolean(callPopWindow && !callPopWindow.closed && callPopRoot);
+  callOverlayEl.classList.toggle('call-overlay--mini', callMinimized && !inPop);
+  if (callMinimized && !inPop) {
+    const expand = () => {
+      callMinimized = false;
+      callFocusWanted = 'minimize';
+      renderCall(call.state());
+    };
     const bar = document.createElement('div');
     bar.className = 'call-mini__bar';
     bar.append(
-      control('Expand', true, expand),
-      control(state.micOn ? 'Mute' : 'Unmute', state.micOn, () => call.toggleMic()),
-      control('Leave', true, leave, ' call-control--leave'),
+      callControl({ key: 'expand', icon: 'expand', label: 'Expand the call', onClick: expand, iconOnly: true }),
+      micControl(true),
+      leaveControl(true),
     );
     callOverlayEl.replaceChildren(compactCallStage(tiles, mainKey, expand), bar);
+    restoreCallControlFocus(callOverlayEl, focusKey);
     resumeCallVideos(tiles);
     return;
   }
@@ -4274,44 +4888,172 @@ function renderCall(state) {
     for (const tile of tiles.values()) stage.appendChild(tile);
   }
 
-  const controls = document.createElement('div');
-  controls.className = 'call-controls';
+  // Above the pictures: where the call is shown (corner, own window, small
+  // window on top). Not call controls, so not in the bar below.
+  const topbar = document.createElement('div');
+  topbar.className = 'call-topbar';
   const pipVideo = pictureInPictureVideo();
   const pipAvailable = Boolean(window.documentPictureInPicture)
     || Boolean(pipVideo && (document.pictureInPictureEnabled || pipVideo.webkitSupportsPresentationMode?.('picture-in-picture')));
-  controls.append(
-    control('Minimize', true, () => { callMinimized = true; renderCall(call.state()); }),
-    ...(pipAvailable ? [control('Small window', true, () => openCallWindow())] : []),
-    control(state.micOn ? 'Mute' : 'Unmute', state.micOn, () => call.toggleMic()),
-    control(state.camOn ? 'Camera off' : 'Camera on', state.camOn, () => call.toggleCam()),
-    ...(state.canShareScreen
-      ? [control(state.screen ? 'Stop sharing' : 'Share screen', !state.screen, () => {
-          (state.screen ? call.stopScreen() : call.shareScreen()).catch(() => {});
-        })]
-      : []),
-    control('Leave', true, leave, ' call-control--leave'),
-  );
+  const spacer = document.createElement('span');
+  spacer.className = 'call-topbar__spacer';
+  // While a transcript is written, by this device or another one in the call,
+  // everybody can see it, at any time, not only in the status line below.
+  const writing = transcriber.state().running ? 'this device' : state.transcribedBy.map(roomMemberName).join(', ');
+  let recordingBadge = null;
+  if (writing) {
+    recordingBadge = document.createElement('span');
+    recordingBadge.className = 'call-topbar__badge';
+    recordingBadge.setAttribute('role', 'status');
+    recordingBadge.textContent = `Transcript running (${writing})`;
+  }
+  if (inPop) {
+    topbar.append(callControl({ key: 'back', icon: 'back', label: 'Back to the page', caption: 'Back to page', onClick: () => callPopWindow?.close() }), ...(recordingBadge ? [recordingBadge] : []));
+  } else {
+    topbar.append(
+      callControl({ key: 'minimize', icon: 'minimize', label: 'Minimize', onClick: () => { callMinimized = true; callFocusWanted = 'expand'; renderCall(call.state()); } }),
+      ...(recordingBadge ? [recordingBadge] : []),
+      spacer,
+      callControl({ key: 'popout', icon: 'popout', label: 'Pop out', onClick: () => openCallPopout() }),
+      ...(pipAvailable ? [callControl({ key: 'pip', icon: 'pip', label: 'Small window', onClick: () => openCallWindow() })] : []),
+    );
+  }
+
+  // The bar: what you do during the call (microphone, camera, screen,
+  // transcript), what you look at next to it (chat, settings), and leaving
+  // it, apart from the rest so it is not hit by accident.
+  const group = (...items) => {
+    const g = document.createElement('div');
+    g.className = 'call-controls__group';
+    g.append(...items.filter(Boolean));
+    return g;
+  };
   // Transcription runs on a computer only: too heavy for a phone.
   const canTranscribe = !/iPhone|iPad|Android/.test(navigator.userAgent);
   // One transcript per call is enough: while another tab writes one (also
   // this person's other device), this one does not start a second.
-  if (canTranscribe && (ts.running || !state.transcribedBy.length)) {
-    controls.append(control(
-      ts.running ? 'Stop transcript' : ts.progress != null ? `Loading model ${ts.progress}%` : 'Transcribe',
-      !ts.running,
-      () => toggleTranscript(),
-    ));
+  const transcriptControl = canTranscribe && (ts.running || !state.transcribedBy.length)
+    ? callControl({
+      key: 'transcript',
+      icon: 'transcript',
+      label: ts.running ? 'Stop transcript' : ts.progress != null ? `Loading model ${ts.progress}%` : 'Transcribe',
+      caption: ts.running ? 'Stop transcript' : ts.progress != null ? `Loading ${ts.progress}%` : 'Transcribe',
+      tone: ts.running ? 'on' : '',
+      onClick: () => toggleTranscript(),
+    })
+    : null;
+  const shareControl = state.canShareScreen
+    ? callControl({
+      key: 'share',
+      icon: 'share',
+      label: state.screen ? 'Stop sharing' : 'Share screen',
+      caption: state.screen ? 'Stop sharing' : 'Share',
+      tone: state.screen ? 'on' : '',
+      onClick: () => (state.screen ? call.stopScreen() : call.shareScreen()).catch(() => {}),
+    })
+    : null;
+  let chatControl = null;
+  if (callChatId()) {
+    const waits = callChatWaitsForYou();
+    const addressed = unreadMentionCount() > 0;
+    chatControl = callControl({
+      key: 'chat',
+      icon: 'chat',
+      label: callChatOpen
+        ? 'Hide chat'
+        : `Chat${callChatUnread ? ` (${callChatUnread} new)` : ''}${addressed ? ', a message is addressed to you' : ''}${waits ? ', needs you' : ''}`,
+      caption: 'Chat',
+      tone: [callChatOpen ? 'on' : '', waits ? 'attention' : ''].join(' '),
+      onClick: () => {
+        callChatOpen = !callChatOpen;
+        if (callChatOpen) callChatUnread = 0;
+        renderCall(call.state());
+      },
+    });
+    const iconBox = chatControl.querySelector('.call-control__icon');
+    if (callChatUnread && !callChatOpen) {
+      const count = document.createElement('span');
+      count.className = 'call-control__badge';
+      count.textContent = callChatUnread > 99 ? '99+' : String(callChatUnread);
+      iconBox.appendChild(count);
+    }
+    // A colleague waits for an answer: said in words on the button itself,
+    // in place of its caption, also while the panel is closed.
+    if ((waits || addressed) && !callChatOpen) {
+      const caption = chatControl.querySelector('.call-control__label');
+      caption.textContent = waits ? 'needs you' : '@ you';
+      caption.classList.add('call-control__label--flag');
+    }
   }
+  const settingsFailed = (state.canFilterNoise && state.noiseFailed && !state.noiseBusy)
+    || (state.canBlur && state.blurFailed && !state.blurBusy);
+  const settingsControl = callControl({
+    key: 'settings',
+    icon: 'settings',
+    label: settingsFailed ? 'Settings, a filter could not start' : 'Settings',
+    caption: 'Settings',
+    tone: [callSettingsOpen ? 'on' : '', settingsFailed ? 'warn' : ''].join(' '),
+    onClick: () => { callSettingsOpen = !callSettingsOpen; renderCall(call.state()); },
+  });
+  settingsControl.setAttribute('aria-expanded', String(callSettingsOpen));
+  settingsControl.setAttribute('aria-controls', 'call-settings');
+
+  const controls = document.createElement('div');
+  controls.className = 'call-controls';
+  controls.append(
+    group(micControl(), camControl(), shareControl, transcriptControl),
+    group(chatControl, settingsControl),
+    group(leaveControl()),
+  );
   const status = document.createElement('p');
   status.className = 'call-status';
   const others = state.transcribedBy.map(roomMemberName);
   status.textContent = [
     state.peers.length ? '' : 'Waiting for the others to join…',
     big ? 'Tap the big picture to go back to all.' : state.peers.length ? 'Tap a picture to make it big.' : '',
-    ts.running ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ''}).` : '',
+    ts.running ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ''}). Say "Hey <name>" and a request to ask a colleague in #team.` : '',
+    ts.running && lastHeard ? `Heard: ${lastHeard.speaker}: ${lastHeard.text.length > 90 ? `${lastHeard.text.slice(0, 90)}…` : lastHeard.text}` : '',
+    wakeListener.active() ? `${wakeListener.active().colleague.name} is listening to ${wakeListener.active().speaker}. Say "${wakeListener.active().colleague.name} Ende" to send, "${wakeListener.active().colleague.name} abbrechen" to drop it.` : '',
     others.length ? `Transcription running (${others.join(', ')}).` : '',
+    callPopupBlocked ? 'The browser blocked the new window. Allow pop-ups for this page and try again.' : '',
   ].filter(Boolean).join(' ');
-  callOverlayEl.replaceChildren(stage, status, controls);
+  const layout = document.createElement('div');
+  layout.className = 'call-layout';
+  const column = document.createElement('div');
+  column.className = 'call-main';
+  column.append(topbar, stage, status, ...(callSettingsOpen ? [callSettingsPanel(state)] : []), controls);
+  layout.append(column);
+  let panel = null;
+  let hadFocus = false;
+  let selection = [0, 0];
+  if (callChatOpen && callChatId()) {
+    panel = callChatPanel();
+    // Moving the panel drops the focus; give it back afterwards.
+    hadFocus = panel.ta.isConnected && panel.ta.getRootNode().activeElement === panel.ta;
+    selection = [panel.ta.selectionStart, panel.ta.selectionEnd];
+    layout.append(panel);
+  }
+  // A select or checkbox of the open settings panel keeps its focus too.
+  const settingsField = callSettingsOpen && callSettingsEl?.contains(callSettingsEl.getRootNode().activeElement)
+    ? callSettingsEl.getRootNode().activeElement
+    : null;
+  const root = inPop ? callPopRoot : callOverlayEl;
+  if (inPop) {
+    callPopRoot.replaceChildren(layout);
+    callOverlayEl.hidden = true;
+    callOverlayEl.replaceChildren();
+  } else {
+    callOverlayEl.replaceChildren(layout);
+  }
+  if (panel) {
+    if (panel.stick) panel.list.scrollTop = panel.list.scrollHeight;
+    if (hadFocus) {
+      panel.ta.focus();
+      panel.ta.setSelectionRange(selection[0], selection[1]);
+    }
+  }
+  if (settingsField?.isConnected) settingsField.focus();
+  else if (!hadFocus) restoreCallControlFocus(root, focusKey);
   resumeCallVideos(tiles);
 }
 
@@ -4431,6 +5173,7 @@ document.addEventListener('click', (event) => {
 
 async function openArtifact(id) {
   artifactViewerEl.hidden = false;
+  artifactViewerEl.dataset.artifactId = String(id);
   artifactViewerEl.innerHTML = '<div class="artifact-viewer__panel"><p>Loading…</p></div>';
   let artifact = null;
   try {
@@ -4695,6 +5438,7 @@ function closeArtifact() {
   artifactViewerEl.hidden = true;
   artifactViewerEl.innerHTML = '';
   delete artifactViewerEl.dataset.view;
+  delete artifactViewerEl.dataset.artifactId;
 }
 artifactViewerEl.addEventListener('click', (event) => {
   if (event.target === artifactViewerEl) closeArtifact();
@@ -4703,8 +5447,41 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !artifactViewerEl.hidden) closeArtifact();
 });
 
-const transcriber = createTranscriber({ onChange: () => renderCall(call.state()) });
+// While a transcript runs, "Hey <name>, ..." in the call is a request to that
+// colleague: it is posted to #team as a message to her, with the last minutes
+// of the call as background (see wake-word.js).
+// The last line the speech recognition wrote, shown in the call so a
+// misheard "Hey <name>" can be seen.
+let lastHeard = null;
+const wakeListener = createWakeListener({ colleagues: () => colleaguesList });
+function askColleagueFromCall({ speaker, colleague, request }) {
+  if (socket.readyState !== WebSocket.OPEN) return;
+  socket.send(JSON.stringify({
+    type: 'channel_message',
+    channelId: 'team-room',
+    text: `${speaker} (in the call): @${colleague.id} ${request}`,
+    attachments: [],
+    callContext: transcriber.recent(3 * 60 * 1000),
+  }));
+}
+const transcriber = createTranscriber({
+  onChange: () => renderCall(call.state()),
+  onLine: (line) => {
+    lastHeard = line;
+    saveTranscriptBackup(transcriber.snapshot());
+    const event = wakeListener.feed(line);
+    if (event?.kind === 'ask') askColleagueFromCall(event);
+    if (event) {
+      renderCall(call.state());
+      // The collecting phase closes by itself after a while; show that too.
+      if (event.kind === 'listening') setTimeout(() => renderCall(call.state()), 5 * 60 * 1000 + 1000);
+    }
+  },
+});
 let transcriptChannelId = null;
+// The saved copy of a transcript is deleted when the room has it, not when it
+// was sent: the room's own message for the document (its title) is the proof.
+let awaitingTranscriptEcho = null;
 
 async function toggleTranscript() {
   if (transcriber.state().running) {
@@ -4721,24 +5498,129 @@ async function toggleTranscript() {
     return;
   }
   call.announceTranscribing(true);
+  callSounds.play('transcriptOn');
   renderCall(call.state());
 }
+
+// A transcript the page lost when it died during a call: offered once the
+// chat is connected. Cancel keeps it for the next start.
+(function offerLostTranscript(tries = 0) {
+  const backup = loadTranscriptBackup();
+  if (!backup || transcriber.state().running) return;
+  if (socket.readyState !== WebSocket.OPEN) {
+    if (tries < 20) setTimeout(() => offerLostTranscript(tries + 1), 3000);
+    return;
+  }
+  const { title, content } = transcriptArtifact(backup);
+  if (!backup.lines.length) { clearTranscriptBackup(); return; }
+  if (window.confirm(`The page closed during a call; its transcript was saved on this device.\n\n${title} (${backup.lines.length} lines)\n\nPost it to #team now? Cancel keeps it for the next time.`)) {
+    socket.send(JSON.stringify({ type: 'room_artifact', kind: 'transcript', title: `${title} (recovered)`, content }));
+    awaitingTranscriptEcho = `${title} (recovered)`;
+  }
+})();
 
 // Posts the transcript to the team room and tells the call it ended.
 async function finishTranscript() {
   call.announceTranscribing(false);
+  callSounds.play('transcriptOff');
   const result = await transcriber.stop();
   if (!result) return;
   const { title, content } = transcriptArtifact(result);
   socket.send(JSON.stringify({ type: 'room_artifact', kind: 'transcript', title, content }));
+  awaitingTranscriptEcho = title;
 }
 
+// The blur is its own file, loaded the first time somebody turns it on.
+const canBlurBackground = typeof WebAssembly === 'object'
+  && typeof Worker === 'function'
+  && typeof HTMLCanvasElement.prototype.captureStream === 'function';
+let backgroundBlurModule = null;
+async function loadBackgroundBlur(track) {
+  backgroundBlurModule ||= import(new URL('./background-blur.js', document.baseURI).href);
+  try {
+    return (await backgroundBlurModule).startBlur(track, document.baseURI);
+  } catch (err) {
+    backgroundBlurModule = null;
+    throw err;
+  }
+}
+const callBlurPreference = {
+  get() {
+    try { return localStorage.getItem('callBlur') === '1'; } catch { return false; }
+  },
+  set(on) {
+    try { localStorage.setItem('callBlur', on ? '1' : '0'); } catch { /* not remembered */ }
+  },
+};
+
+// The noise filter is its own file as well, loaded when a call starts; on
+// unless the person turned it off.
+const canFilterNoise = typeof WebAssembly === 'object'
+  && typeof AudioWorkletNode === 'function'
+  && typeof AudioContext === 'function';
+let noiseFilterModule = null;
+async function loadNoiseFilter(track) {
+  noiseFilterModule ||= import(new URL('./noise-suppression.js', document.baseURI).href);
+  try {
+    return (await noiseFilterModule).startNoiseSuppression(track, document.baseURI);
+  } catch (err) {
+    noiseFilterModule = null;
+    throw err;
+  }
+}
+// On unless the person turned it off; on a phone it starts off, until the
+// person turns it on (the filter can sound broken on a phone outdoors).
+const onPhone = /iPhone|iPad|Android/.test(navigator.userAgent);
+const callNoisePreference = {
+  get() {
+    try {
+      const stored = localStorage.getItem('callNoise');
+      return stored === null ? !onPhone : stored !== '0';
+    } catch { return !onPhone; }
+  },
+  set(on) {
+    try { localStorage.setItem('callNoise', on ? '1' : '0'); } catch { /* not remembered */ }
+  },
+};
+
+// Sounds in a call (joining, leaving, muting, a transcript): on unless the
+// person switched them off, kept per browser.
+const callSoundsPreference = {
+  get() {
+    try { return localStorage.getItem('callSounds') !== '0'; } catch { return true; }
+  },
+  set(on) {
+    try { localStorage.setItem('callSounds', on ? '1' : '0'); } catch { /* not remembered */ }
+  },
+};
+const callSounds = createCallSounds({ enabled: () => callSoundsPreference.get() });
+const CALL_SOUND_FOR = { joined: 'start', left: 'end', 'peer-joined': 'peerJoin', 'peer-left': 'peerLeave' };
+
+// Video and sound quality of a call: the person's choice, kept per browser.
+const callQualityPreference = {
+  get() {
+    try { return cleanQuality(JSON.parse(localStorage.getItem('callQuality')), onPhone); } catch { return cleanQuality(null, onPhone); }
+  },
+  set(quality) {
+    try { localStorage.setItem('callQuality', JSON.stringify(quality)); } catch { /* not remembered */ }
+  },
+};
+
 const call = createCallController({
+  quality: callQualityPreference.get(),
   sendSignal: (to, data) => {
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'call_signal', to, data }));
   },
   fetchIce: () => fetch('api/ice').then((r) => r.json()),
   onChange: renderCall,
+  onEvent: (name, detail) => {
+    const sound = name === 'mic' ? (detail.on ? 'unmute' : 'mute')
+      : name === 'transcribing' ? (detail.on ? 'transcriptOn' : 'transcriptOff')
+      : CALL_SOUND_FOR[name];
+    if (sound) callSounds.play(sound);
+  },
+  loadBlur: canBlurBackground ? loadBackgroundBlur : undefined,
+  loadNoise: canFilterNoise ? loadNoiseFilter : undefined,
 });
 window.addEventListener('pagehide', () => call.leave());
 
@@ -4746,6 +5628,7 @@ document.addEventListener('visibilitychange', () => {
   // Only a phone stops the camera in the background; on a computer the
   // picture goes on (as in other call apps), so nothing to tell the others.
   if (/iPhone|iPad|Android/.test(navigator.userAgent)) call.setAway(document.visibilityState !== 'visible');
+  if (document.visibilityState === 'visible') call.refreshMicrophone();
   if (socket.readyState === WebSocket.OPEN) {
     socket.send(JSON.stringify({ type: 'visibility', visible: document.visibilityState === 'visible' }));
   }
@@ -4793,6 +5676,7 @@ function respondToPermission(key, requestId, allow, isChannel) {
   if (isChannel) {
     channelPendingPermission.delete(key);
     renderChannelMessages();
+    if (call.state().joined) renderCall(call.state());
   } else {
     pendingPermission.delete(key);
     renderMessages();
@@ -4823,8 +5707,10 @@ function PermissionCard({ permission, colleagueId, isChannel }) {
   const setConfirming = (on) => {
     if (on) confirmingAllowAll.add(permission.requestId);
     else confirmingAllowAll.delete(permission.requestId);
-    if (isChannel) renderChannelMessages();
-    else renderMessages();
+    if (isChannel) {
+      renderChannelMessages();
+      refreshCallChat();
+    } else renderMessages();
   };
   const name = colleaguesById.get(key.split('::')[0])?.name || 'She';
   const where = isChannel ? 'this channel' : 'this chat';
@@ -5214,7 +6100,7 @@ function GithubCard({ gref }) {
   </div>`;
 }
 
-function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, onToggleTrailEntry, onWithdraw, variant = null, onReply = null, onReact = null, accent = null, onEmoji = null, roomYouId = null }) {
+function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, onToggleTrailEntry, onWithdraw, variant = null, onReply = null, onReact = null, accent = null, onEmoji = null, roomYouId = null, receipt = null, onDelete = null }) {
   const isToolUse = item.toolInput !== undefined;
   const time = formatMessageTime(item.createdAt);
   const reactions = item.reactions || [];
@@ -5227,7 +6113,7 @@ function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, 
   return html`
     <${Fragment}>
       ${item.trail?.length ? html`<${TrailBox} trail=${item.trail} onToggleEntry=${onToggleTrailEntry} />` : null}
-      <div class="message message--${role}${variant ? ` message--${variant}` : ''}${item.pending ? ' message--pending' : ''}${onEmoji ? ' message--room' : ''}${pickerKey ? ' message--pickable' : ''}" style=${accent ? `--person: ${accent}` : null} data-room-id=${onEmoji ? item.roomId : null} data-picker-key=${pickerKey}>
+      <div class="message message--${role}${variant ? ` message--${variant}` : ''}${item.pending ? ' message--pending' : ''}${onEmoji ? ' message--room' : ''}${pickerKey ? ' message--pickable' : ''}" style=${accent ? `--person: ${accent}` : null} data-room-id=${onEmoji ? item.roomId : null} data-read-id=${item.roomId ?? null} data-picker-key=${pickerKey}>
         ${avatarColleague ? html`<${Avatar} colleague=${avatarColleague} />` : null}
         ${isToolUse
           ? html`
@@ -5296,6 +6182,9 @@ function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, 
                   ${canPick
                     ? html`<button type="button" class="copy-button" aria-label="React to this message" aria-expanded=${picking ? 'true' : 'false'} onClick=${(e) => { e.stopPropagation(); toggleReactionPicker(pickerKey); }}>React</button>`
                     : null}
+                  ${onDelete
+                    ? html`<button type="button" class="copy-button" aria-label="Delete this document for everybody" onClick=${onDelete}>Delete</button>`
+                    : null}
                   ${item.text && !item.artifact
                     ? html`<button type="button" class="copy-button" aria-label="Copy message as Markdown" onClick=${(event) => copyWithFeedback(item.text, event.currentTarget)}>Copy</button>`
                     : null}
@@ -5305,6 +6194,7 @@ function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, 
                           ? html`<button type="button" class="withdraw-button" disabled=${Boolean(item.withdrawing)} aria-label="Withdraw this message, it has not been read yet" onClick=${onWithdraw}>Withdraw</button>`
                           : null}`
                     : time ? html`<time class="message__time">${time}</time>` : null}
+                  ${receipt ? html`<span class="message__receipt">${receipt}</span>` : null}
                 </span>
               </span>
             `}
@@ -5655,7 +6545,9 @@ function renderChannelMessages({ forceScrollToBottom = false } = {}) {
         ? (key) => sendReaction(key, item.senderId, sender?.name || '', item.text, item.roomId)
         : null}
       roomYouId=${isRoom ? channelsById.get(activeChannelId)?.room?.you?.id || null : null}
+      receipt=${isRoom ? receiptLine(item) : null}
       onEmoji=${isRoom && item.roomId != null && !item.pending ? (emoji) => toggleRoomReaction(item.roomId, emoji) : null}
+      onDelete=${isRoom && item.artifact && item.roomId != null ? () => deleteRoomArtifact(item) : null}
     />`;
   };
 
@@ -5684,6 +6576,9 @@ function renderChannelMessages({ forceScrollToBottom = false } = {}) {
           <//>
         `
       )}
+      ${isRoom && othersTypingNames().length
+        ? html`<div class="typing-indicator" role="status">${typingLine(othersTypingNames())}</div>`
+        : null}
       ${permissionEntries.map(
         (permission) => html`<${PermissionCard}
           key=${channelKey(permission.colleagueId, permission.channelId)}
@@ -5706,6 +6601,10 @@ function renderChannelMessages({ forceScrollToBottom = false } = {}) {
   followThinkingTail();
   if (stickToBottom) scrollMessagesToBottom();
   else updateScrollToBottomButton();
+  if (isRoom) {
+    scheduleRoomRead();
+    updateUnreadMentionBar();
+  } else unreadMentionBarEl.hidden = true;
 }
 
 async function selectChannel(channel) {
@@ -6321,7 +7220,15 @@ function renderChannelsSection() {
         ? `<span class="colleague__role colleague__role--typing">${typingNames.join(', ')} typing…</span>`
         : `<span class="colleague__role">${memberNames}</span>`);
     button.appendChild(text);
-    appendUnreadBadge(button, UNREAD_CHANNEL_PREFIX + channel.id);
+    const addressed = channel.room?.unreadMentions || 0;
+    if (addressed) {
+      // Something addressed to this person that they have not read: a count, not just a dot.
+      const badge = document.createElement('span');
+      badge.className = 'unread-badge unread-badge--mention';
+      badge.textContent = `@${addressed}`;
+      badge.title = addressed === 1 ? 'Addressed to you, not read yet' : `${addressed} addressed to you, not read yet`;
+      button.appendChild(badge);
+    } else appendUnreadBadge(button, UNREAD_CHANNEL_PREFIX + channel.id);
     appendDraftBadge(button, channelConvKey(channel.id));
     button.addEventListener('click', () => selectChannel(channel));
     sidebarEl.appendChild(button);
@@ -7122,6 +8029,7 @@ function autoResizeComposer() {
 }
 
 input.addEventListener('input', () => {
+  if (channelsById.get(activeChannelId)?.room) announceTyping();
   autoResizeComposer();
   if (currentSlashToken()) {
     refreshSlashList();
@@ -7294,6 +8202,14 @@ document.addEventListener('keydown', (event) => {
 
 // Shows the message a reply answers, if it is loaded: scrolled into view
 // and lit up for a moment.
+// Deletes a document of the team room (a call transcript, say) and its card,
+// for everyone in the room.
+function deleteRoomArtifact(item) {
+  if (!item.artifact || socket.readyState !== WebSocket.OPEN) return;
+  if (!window.confirm(`Delete “${item.artifact.title}” from the room for everybody? This cannot be undone.`)) return;
+  socket.send(JSON.stringify({ type: 'room_artifact_delete', id: item.artifact.id }));
+}
+
 function jumpToRoomMessage(roomId) {
   const el = messagesEl.querySelector(`.message[data-room-id="${Number(roomId)}"]`);
   if (!el) return;

@@ -5994,8 +5994,71 @@
     return choice;
   }
 
+  // chat/src/hide-activity.js
+  var HIDE_ACTIVITY_KEY = "hire-juno-chat:hide-activity";
+  function readHideActivity(storage = globalThis.localStorage) {
+    try {
+      return storage.getItem(HIDE_ACTIVITY_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }
+  function writeHideActivity(hidden, storage = globalThis.localStorage) {
+    try {
+      if (hidden) storage.setItem(HIDE_ACTIVITY_KEY, "1");
+      else storage.removeItem(HIDE_ACTIVITY_KEY);
+    } catch {
+    }
+    return Boolean(hidden);
+  }
+  function applyHideActivity(hidden, root = globalThis.document?.documentElement) {
+    root?.classList.toggle("hide-activity", Boolean(hidden));
+    return Boolean(hidden);
+  }
+
+  // chat/src/call-quality.js
+  var VIDEO_PRESETS = {
+    low: { label: "Low (360p)", width: 640, height: 360, frameRate: 24, maxBitrate: 6e5 },
+    standard: { label: "Standard (480p)", width: 854, height: 480, frameRate: 30, maxBitrate: 1e6 },
+    high: { label: "High (720p)", width: 1280, height: 720, frameRate: 30, maxBitrate: 18e5 },
+    full: { label: "Full HD (1080p)", width: 1920, height: 1080, frameRate: 30, maxBitrate: 35e5 }
+  };
+  var AUDIO_PRESETS = {
+    standard: { label: "Standard (32 kbit/s)", maxBitrate: 32e3 },
+    high: { label: "High (64 kbit/s)", maxBitrate: 64e3 },
+    studio: { label: "Studio (128 kbit/s)", maxBitrate: 128e3 }
+  };
+  function defaultQuality(onPhone2 = false) {
+    return { video: onPhone2 ? "standard" : "high", audio: "high" };
+  }
+  function cleanQuality(value, onPhone2 = false) {
+    const fallback = defaultQuality(onPhone2);
+    return {
+      video: Object.hasOwn(VIDEO_PRESETS, value?.video) ? value.video : fallback.video,
+      audio: Object.hasOwn(AUDIO_PRESETS, value?.audio) ? value.audio : fallback.audio
+    };
+  }
+  function cameraConstraints(quality) {
+    const p3 = VIDEO_PRESETS[quality.video] || VIDEO_PRESETS.high;
+    return { width: { ideal: p3.width }, height: { ideal: p3.height }, frameRate: { ideal: p3.frameRate } };
+  }
+  async function limitSender(sender, { maxBitrate, maxFramerate }) {
+    if (!sender?.getParameters || !sender.setParameters) return false;
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings?.length) params.encodings = [{}];
+      params.encodings[0].maxBitrate = maxBitrate;
+      if (maxFramerate) params.encodings[0].maxFramerate = maxFramerate;
+      await sender.setParameters(params);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   // chat/src/call.js
-  function createCallController({ sendSignal, fetchIce, onChange }) {
+  function createCallController({ sendSignal, fetchIce, onChange, onEvent, loadBlur, loadNoise, quality: initialQuality }) {
+    let quality = cleanQuality(initialQuality);
     const tab = Math.random().toString(36).slice(2, 10);
     let me = null;
     let local = null;
@@ -6005,6 +6068,19 @@
     let joined = false;
     let micOn = true;
     let camOn = true;
+    let rawCam = null;
+    let blur = null;
+    let blurOn = false;
+    let blurBusy = false;
+    let blurFailed = false;
+    let rawMic = null;
+    let noise = null;
+    let noiseOn = false;
+    let noiseBusy = false;
+    let noiseFailed = false;
+    let micBusy = false;
+    const attempts = /* @__PURE__ */ new Map();
+    const waitingFor = /* @__PURE__ */ new Map();
     let screen = null;
     const sharingPeers = /* @__PURE__ */ new Set();
     const transcribing = /* @__PURE__ */ new Map();
@@ -6012,6 +6088,7 @@
     const key = (member, t4) => `${member}:${t4}`;
     const myKey = () => key(me, tab);
     const changed = () => onChange?.(state());
+    const happened = (name, detail = {}) => onEvent?.(name, detail);
     function state() {
       for (const [k3, o3] of others) if (Date.now() - o3.seen > 9e4) others.delete(k3);
       return {
@@ -6020,6 +6097,15 @@
         transcribedBy: [...new Set(transcribing.values())],
         micOn,
         camOn,
+        quality,
+        canBlur: Boolean(loadBlur),
+        blurOn,
+        blurBusy,
+        blurFailed,
+        canFilterNoise: Boolean(loadNoise),
+        noiseOn,
+        noiseBusy,
+        noiseFailed,
         local,
         screen,
         canShareScreen: Boolean(navigator.mediaDevices?.getDisplayMedia),
@@ -6042,11 +6128,12 @@
       const k3 = key(member, peerTab);
       if (peers.has(k3)) return peers.get(k3);
       const pc = new RTCPeerConnection({ iceServers });
-      const peer = { member, tab: peerTab, pc, stream: null, screenStream: null, camSender: null, screenTx: null };
+      const peer = { member, tab: peerTab, pc, stream: null, screenStream: null, camSender: null, micSender: null, screenTx: null };
       peers.set(k3, peer);
       for (const track of local.getTracks()) {
         const sender = pc.addTrack(track, local);
         if (track.kind === "video") peer.camSender = sender;
+        else peer.micSender = sender;
       }
       if (screen) send(member, { kind: "sharing", on: true, toTab: peerTab });
       pc.onicecandidate = (event) => {
@@ -6064,16 +6151,56 @@
         event.track.onunmute = changed;
         changed();
       };
+      peer.timer = setTimeout(() => {
+        if (peers.get(k3) === peer && pc.connectionState !== "connected") retry(k3, peer);
+      }, 1e4);
       pc.onconnectionstatechange = () => {
-        if (["failed", "closed"].includes(pc.connectionState)) dropPeer(k3);
-        else changed();
+        if (pc.connectionState === "connected") {
+          clearTimeout(peer.timer);
+          attempts.delete(k3);
+          limitPeer(peer);
+          changed();
+        } else if (["failed", "closed"].includes(pc.connectionState)) {
+          if (peers.get(k3) === peer) retry(k3, peer);
+        } else changed();
       };
       changed();
       return peer;
     }
+    function limitPeer(peer) {
+      const v3 = VIDEO_PRESETS[quality.video];
+      const a3 = AUDIO_PRESETS[quality.audio];
+      limitSender(peer.camSender, { maxBitrate: v3.maxBitrate, maxFramerate: v3.frameRate });
+      limitSender(peer.micSender, { maxBitrate: a3.maxBitrate });
+    }
+    function retry(k3, peer) {
+      const { member, tab: peerTab } = peer;
+      dropPeer(k3);
+      const n3 = (attempts.get(k3) || 0) + 1;
+      attempts.set(k3, n3);
+      if (n3 > 3 || !joined || !others.has(k3)) return;
+      console.warn(`call: connection to ${k3} did not come up, trying again (${n3}/3)`);
+      if (myKey() > k3) meet(member, peerTab);
+      else send(member, { kind: "redo", toTab: peerTab });
+    }
+    function waitForOffer(member, peerTab) {
+      const k3 = key(member, peerTab);
+      clearTimeout(waitingFor.get(k3));
+      waitingFor.set(k3, setTimeout(() => {
+        waitingFor.delete(k3);
+        if (!joined || !others.has(k3) || peers.has(k3)) return;
+        const n3 = (attempts.get(k3) || 0) + 1;
+        attempts.set(k3, n3);
+        if (n3 > 3) return;
+        console.warn(`call: no offer from ${k3}, asking for one (${n3}/3)`);
+        send(member, { kind: "redo", toTab: peerTab });
+        waitForOffer(member, peerTab);
+      }, 8e3));
+    }
     function dropPeer(k3) {
       const peer = peers.get(k3);
       if (!peer) return;
+      clearTimeout(peer.timer);
       peers.delete(k3);
       sharingPeers.delete(k3);
       transcribing.delete(k3);
@@ -6098,8 +6225,12 @@
       send(member, { kind: "offer", toTab: peerTab, sdp: peer.pc.localDescription.toJSON() });
     }
     function meet(member, peerTab) {
-      if (!joined || peers.has(key(member, peerTab))) return;
+      if (!joined) return;
+      const old = peers.get(key(member, peerTab));
+      if (old && ["failed", "closed", "disconnected"].includes(old.pc.connectionState)) dropPeer(key(member, peerTab));
+      if (peers.has(key(member, peerTab))) return;
       if (myKey() > key(member, peerTab)) offerTo(member, peerTab).catch(() => dropPeer(key(member, peerTab)));
+      else waitForOffer(member, peerTab);
     }
     async function handle(from, data) {
       if (!data || typeof data.tab !== "string") return;
@@ -6110,6 +6241,7 @@
           if (joined) send(from, { kind: "here", toTab: data.tab });
           return;
         case "join":
+          if (joined && !others.has(k3) && !peers.has(k3)) happened("peer-joined", { member: from });
           others.set(k3, { member: from, seen: Date.now() });
           if (joined) {
             send(from, { kind: "here", toTab: data.tab });
@@ -6122,12 +6254,20 @@
           meet(from, data.tab);
           changed();
           return;
+        case "redo":
+          if (joined) {
+            others.set(k3, { member: from, seen: Date.now() });
+            dropPeer(k3);
+            meet(from, data.tab);
+          }
+          return;
         case "away":
           if (data.on) away.add(k3);
           else away.delete(k3);
           changed();
           return;
         case "transcribing":
+          if (joined && Boolean(data.on) !== transcribing.has(k3)) happened("transcribing", { on: Boolean(data.on), member: from });
           if (data.on) transcribing.set(k3, from);
           else transcribing.delete(k3);
           changed();
@@ -6138,12 +6278,18 @@
           changed();
           return;
         case "leave":
+          if (joined && (others.has(k3) || peers.has(k3))) happened("peer-left", { member: from });
           others.delete(k3);
+          clearTimeout(waitingFor.get(k3));
+          waitingFor.delete(k3);
           dropPeer(k3);
           changed();
           return;
         case "offer": {
           if (!joined) return;
+          dropPeer(k3);
+          clearTimeout(waitingFor.get(k3));
+          waitingFor.delete(k3);
           const peer = peerFor(from, data.tab);
           await peer.pc.setRemoteDescription(data.sdp);
           const extra = peer.pc.getTransceivers().find((t4) => t4.receiver.track.kind === "video" && t4.sender !== peer.camSender);
@@ -6176,13 +6322,38 @@
         }) : null;
       }));
     }
+    async function swapCamera(track) {
+      track.enabled = camOn;
+      for (const old of local.getVideoTracks()) local.removeTrack(old);
+      local.addTrack(track);
+      await Promise.all([...peers.values()].map((peer) => {
+        if (!peer.screenTx && screen) return null;
+        return peer.camSender?.replaceTrack(track).catch(() => {
+        });
+      }));
+    }
+    async function swapMicrophone(track) {
+      track.enabled = micOn;
+      for (const old of local.getAudioTracks()) local.removeTrack(old);
+      local.addTrack(track);
+      await Promise.all([...peers.values()].map((peer) => peer.micSender?.replaceTrack(track).catch(() => {
+      })));
+    }
     return {
       tab,
       state,
       // Called with every 'call_signal' the chat's WebSocket delivers.
       onSignal(from, data) {
-        handle(from, data).catch(() => {
+        handle(from, data).catch((err) => console.warn(`call: signal ${data?.kind} from ${from} failed:`, err));
+      },
+      // Changes the quality during the call (or before it): the camera is asked
+      // for the new size, every connection gets the new limits.
+      async setQuality(next) {
+        quality = cleanQuality({ ...quality, ...next });
+        if (joined && rawCam?.applyConstraints) await rawCam.applyConstraints(cameraConstraints(quality)).catch(() => {
         });
+        for (const peer of peers.values()) limitPeer(peer);
+        changed();
       },
       // Asks whether a call is running (when the team room is opened).
       probe() {
@@ -6193,12 +6364,21 @@
         const ice = await fetchIce();
         me = ice.you?.id || "me";
         iceServers = ice.iceServers || [];
-        local = await navigator.mediaDevices.getUserMedia({ audio: true, video: { facingMode: "user" } });
+        local = await navigator.mediaDevices.getUserMedia({ audio: true, video: { facingMode: "user", ...cameraConstraints(quality) } });
+        rawCam = local.getVideoTracks()[0] || null;
+        rawMic = local.getAudioTracks()[0] || null;
+        noiseOn = false;
+        noiseBusy = false;
+        noiseFailed = false;
         joined = true;
         micOn = true;
         camOn = true;
+        blurOn = false;
+        blurBusy = false;
+        blurFailed = false;
         send("*", { kind: "join" });
         changed();
+        happened("joined");
       },
       // Sends the screen to everyone in the call on the second video channel;
       // the camera keeps running.
@@ -6234,21 +6414,127 @@
           screen = null;
         }
         send("*", { kind: "leave" });
+        for (const timer of waitingFor.values()) clearTimeout(timer);
+        waitingFor.clear();
         for (const k3 of [...peers.keys()]) dropPeer(k3);
         for (const track of local?.getTracks() || []) track.stop();
+        rawCam?.stop();
+        rawMic?.stop();
+        blur?.stop();
+        noise?.stop();
+        rawMic = null;
+        noise = null;
+        noiseOn = false;
+        noiseBusy = false;
+        rawCam = null;
+        blur = null;
+        blurOn = false;
+        blurBusy = false;
         local = null;
         joined = false;
         changed();
+        happened("left");
+      },
+      // A phone stops the microphone while the app is in the background and does
+      // not always start it again: get a new one and put it on every connection.
+      async refreshMicrophone() {
+        if (!joined || !rawMic || micBusy || !navigator.mediaDevices) return;
+        if (rawMic.readyState === "live" && !rawMic.muted) return;
+        micBusy = true;
+        try {
+          const fresh = (await navigator.mediaDevices.getUserMedia({ audio: true })).getAudioTracks()[0];
+          if (!joined) {
+            fresh.stop();
+            return;
+          }
+          const old = rawMic;
+          const oldNoise = noise;
+          rawMic = fresh;
+          fresh.enabled = micOn;
+          if (noiseOn && loadNoise) {
+            noise = await loadNoise(fresh);
+            await swapMicrophone(noise.track);
+          } else {
+            await swapMicrophone(fresh);
+          }
+          oldNoise?.stop();
+          old.stop();
+        } catch (err) {
+          console.warn("call: could not get the microphone back:", err);
+        } finally {
+          micBusy = false;
+          changed();
+        }
       },
       toggleMic() {
         micOn = !micOn;
+        if (micOn) this.refreshMicrophone();
         for (const track of local?.getAudioTracks() || []) track.enabled = micOn;
+        if (rawMic) rawMic.enabled = micOn;
         changed();
+        happened("mic", { on: micOn });
       },
       toggleCam() {
         camOn = !camOn;
         for (const track of local?.getVideoTracks() || []) track.enabled = camOn;
+        if (rawCam) rawCam.enabled = camOn;
         changed();
+      },
+      // Sends the voice through a noise filter instead of the plain microphone (or back).
+      async setNoiseFilter(on) {
+        if (!loadNoise || !joined || !rawMic || on === noiseOn || noiseBusy) return;
+        noiseBusy = true;
+        noiseFailed = false;
+        changed();
+        try {
+          if (on) {
+            const handle2 = await loadNoise(rawMic);
+            if (!joined) {
+              handle2.stop();
+              return;
+            }
+            noise = handle2;
+            await swapMicrophone(handle2.track);
+          } else {
+            await swapMicrophone(rawMic);
+            noise?.stop();
+            noise = null;
+          }
+          noiseOn = on;
+        } catch {
+          noiseFailed = true;
+        } finally {
+          noiseBusy = false;
+          changed();
+        }
+      },
+      // Sends a blurred picture of the camera instead of the plain one (or back).
+      async setBlur(on) {
+        if (!loadBlur || !joined || !rawCam || on === blurOn || blurBusy) return;
+        blurBusy = true;
+        blurFailed = false;
+        changed();
+        try {
+          if (on) {
+            const handle2 = await loadBlur(rawCam);
+            if (!joined) {
+              handle2.stop();
+              return;
+            }
+            blur = handle2;
+            await swapCamera(handle2.track);
+          } else {
+            await swapCamera(rawCam);
+            blur?.stop();
+            blur = null;
+          }
+          blurOn = on;
+        } catch {
+          blurFailed = true;
+        } finally {
+          blurBusy = false;
+          changed();
+        }
       }
     };
   }
@@ -6354,6 +6640,67 @@
     return field;
   }
 
+  // chat/src/call-sounds.js
+  var SOUNDS = {
+    start: [{ f: 523.25, at: 0, d: 0.14 }, { f: 783.99, at: 0.12, d: 0.24 }],
+    end: [{ f: 783.99, at: 0, d: 0.14 }, { f: 587.33, at: 0.12, d: 0.14 }, { f: 392, at: 0.24, d: 0.3 }],
+    peerJoin: [{ f: 659.25, at: 0, d: 0.12 }, { f: 880, at: 0.1, d: 0.2 }],
+    peerLeave: [{ f: 659.25, at: 0, d: 0.12 }, { f: 493.88, at: 0.1, d: 0.2 }],
+    mute: [{ f: 392, at: 0, d: 0.1 }, { f: 293.66, at: 0.08, d: 0.14 }],
+    unmute: [{ f: 440, at: 0, d: 0.1 }, { f: 587.33, at: 0.08, d: 0.14 }],
+    transcriptOn: [{ f: 880, at: 0, d: 0.09 }, { f: 880, at: 0.16, d: 0.09 }, { f: 1174.66, at: 0.32, d: 0.16 }],
+    transcriptOff: [{ f: 1174.66, at: 0, d: 0.09 }, { f: 880, at: 0.14, d: 0.09 }, { f: 659.25, at: 0.28, d: 0.2 }]
+  };
+  var SOUND_NAMES = Object.keys(SOUNDS);
+  var LEVEL = 0.09;
+  var REPEAT_MS = 250;
+  function createCallSounds({ makeContext = () => new (globalThis.AudioContext || globalThis.webkitAudioContext)(), enabled = () => true, now = () => Date.now() } = {}) {
+    let context = null;
+    const lastPlayed = /* @__PURE__ */ new Map();
+    function audio() {
+      if (!context) context = makeContext();
+      if (context.state === "suspended") context.resume?.();
+      return context;
+    }
+    return {
+      // Called from a click (joining the call): a browser lets audio start
+      // only after a gesture, and later events then play without one.
+      prime() {
+        try {
+          audio();
+        } catch {
+        }
+      },
+      play(name) {
+        if (!enabled() || !SOUNDS[name]) return false;
+        const t4 = now();
+        if (t4 - (lastPlayed.get(name) ?? -Infinity) < REPEAT_MS) return false;
+        lastPlayed.set(name, t4);
+        try {
+          const ctx = audio();
+          const start = ctx.currentTime + 0.02;
+          for (const note of SOUNDS[name]) {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = "sine";
+            osc.frequency.value = note.f;
+            const from = start + note.at;
+            gain.gain.setValueAtTime(1e-4, from);
+            gain.gain.exponentialRampToValueAtTime(LEVEL, from + 0.012);
+            gain.gain.exponentialRampToValueAtTime(1e-4, from + note.d);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(from);
+            osc.stop(from + note.d + 0.03);
+          }
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    };
+  }
+
   // chat/src/transcribe.js
   var RATE = 16e3;
   var MAX_SECONDS = 20;
@@ -6382,7 +6729,7 @@
     }
     return kept.join(" ");
   }
-  function createTranscriber({ language = "german", onChange } = {}) {
+  function createTranscriber({ language = "german", onChange, onLine } = {}) {
     let worker = null;
     let ready = null;
     let device = null;
@@ -6434,7 +6781,9 @@
         lastMs = msg.ms;
         const text2 = cleanPiece(msg.text);
         if (meta && text2) {
-          lines.push({ at: meta.at, speaker: meta.speaker, text: text2 });
+          const line = { at: meta.at, speaker: meta.speaker, text: text2 };
+          lines.push(line);
+          onLine?.(line);
         }
       }
       pump();
@@ -6503,6 +6852,12 @@
     }
     return {
       state,
+      // The last minutes of the call as plain text, one line per piece spoken.
+      recent(ms, maxChars = 4e3) {
+        const since = Date.now() - ms;
+        const text2 = [...lines].filter((l3) => l3.at >= since).sort((a3, b2) => a3.at - b2.at).map((l3) => `${l3.speaker}: ${l3.text}`).join("\n");
+        return text2.length > maxChars ? text2.slice(-maxChars) : text2;
+      },
       async start() {
         await loadWorker();
         startedAt = Date.now();
@@ -6515,6 +6870,12 @@
         const keys = new Set(participants.map((p3) => p3.key));
         for (const p3 of participants) attach(p3.key, p3.stream, p3.name);
         for (const k3 of [...sources.keys()]) if (!keys.has(k3)) detach(k3);
+      },
+      // What has been written down so far, same shape as stop() returns; for
+      // the backup that survives a crash of the page.
+      snapshot() {
+        if (!startedAt) return null;
+        return { startedAt, endedAt: Date.now(), model: modelName, lines: [...lines].sort((a3, b2) => a3.at - b2.at) };
       },
       // Stops listening, waits for the pieces still queued, returns the lines.
       async stop() {
@@ -6530,6 +6891,27 @@
       }
     };
   }
+  var BACKUP_KEY = "callTranscriptBackup";
+  function saveTranscriptBackup(snapshot, storage = globalThis.localStorage) {
+    try {
+      if (snapshot) storage.setItem(BACKUP_KEY, JSON.stringify(snapshot));
+    } catch {
+    }
+  }
+  function loadTranscriptBackup(storage = globalThis.localStorage) {
+    try {
+      const value = JSON.parse(storage.getItem(BACKUP_KEY));
+      return value && Array.isArray(value.lines) && value.startedAt ? value : null;
+    } catch {
+      return null;
+    }
+  }
+  function clearTranscriptBackup(storage = globalThis.localStorage) {
+    try {
+      storage.removeItem(BACKUP_KEY);
+    } catch {
+    }
+  }
   function transcriptArtifact({ startedAt, endedAt, model, lines }) {
     const date = new Date(startedAt).toLocaleDateString([], { day: "2-digit", month: "2-digit", year: "numeric" });
     const time = (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -6544,6 +6926,134 @@
       last = line.speaker;
     }
     return { title, content: parts.join("\n").trim() + "\n" };
+  }
+
+  // chat/src/wake-word.js
+  var GREETINGS = /* @__PURE__ */ new Set(["hey", "hay", "hei", "hej", "hi", "hallo", "ok", "okay", "okey", "ey", "he", "heya", "heyy"]);
+  var LINKING = /* @__PURE__ */ new Set(["dass", "und", "oder", "aber", "weil", "damit", "denn", "sondern", "wenn", "ob", "sowie", "that", "and", "or", "but", "because", "if", "then", "to", "for", "of", "the", "a", "ein", "eine", "einen", "der", "die", "den", "dem"]);
+  var MIN_REQUEST_WORDS = 2;
+  function plain(text2) {
+    return text2.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/ß/g, "ss");
+  }
+  function distance(a3, b2) {
+    const row = Array.from({ length: b2.length + 1 }, (_2, i3) => i3);
+    for (let i3 = 1; i3 <= a3.length; i3 += 1) {
+      let diagonal = row[0];
+      row[0] = i3;
+      for (let j3 = 1; j3 <= b2.length; j3 += 1) {
+        const above = row[j3];
+        row[j3] = Math.min(row[j3] + 1, row[j3 - 1] + 1, diagonal + (a3[i3 - 1] === b2[j3 - 1] ? 0 : 1));
+        diagonal = above;
+      }
+    }
+    return row[b2.length];
+  }
+  function colleagueFor(word, colleagues) {
+    const names = colleagues.map((c3) => ({ colleague: c3, name: plain(String(c3.name || "").split(/\s+/)[0]) })).filter((n3) => n3.name);
+    const exact = names.filter((n3) => n3.name === word);
+    if (exact.length) return exact.length === 1 ? exact[0].colleague : null;
+    for (const [slack, minLength] of [[1, 5], [2, 5]]) {
+      const near = names.filter((n3) => n3.name.length >= minLength && distance(n3.name, word) <= slack);
+      if (near.length === 1) return near[0].colleague;
+      if (near.length > 1) return null;
+    }
+    return null;
+  }
+  function findWake(text2, colleagues) {
+    const words = [...String(text2).matchAll(/[\p{L}]+/gu)];
+    for (let i3 = 0; i3 + 1 < words.length; i3 += 1) {
+      const first = plain(words[i3][0]);
+      const joined = [...GREETINGS].find((g2) => g2.length >= 2 && first.length > g2.length + 2 && first.startsWith(g2));
+      if (joined && i3 >= 0) {
+        const merged = colleagueFor(first.slice(joined.length), colleagues);
+        if (merged) {
+          const end2 = words[i3].index + words[i3][0].length;
+          return { colleague: merged, request: String(text2).slice(end2).replace(/^[\s,.:;!?–—-]+/, "").trim() };
+        }
+      }
+      if (!GREETINGS.has(first)) continue;
+      const colleague = colleagueFor(plain(words[i3 + 1][0]), colleagues);
+      if (!colleague) continue;
+      const end = words[i3 + 1].index + words[i3 + 1][0].length;
+      return { colleague, request: String(text2).slice(end).replace(/^[\s,.:;!?–—-]+/, "").trim() };
+    }
+    return null;
+  }
+  var wordCount = (text2) => (text2.match(/[\p{L}\p{N}]+/gu) || []).length;
+  function isOpen(text2) {
+    const t4 = text2.trim();
+    if (/[,:;–—-]$|…$|\.\.\.$/u.test(t4)) return true;
+    if (/[.!?]["')»“”]*$/u.test(t4)) return false;
+    const last = [...t4.matchAll(/[\p{L}]+/gu)].pop();
+    return Boolean(last) && LINKING.has(plain(last[0]));
+  }
+  var END_WORDS = /* @__PURE__ */ new Set(["ende", "end"]);
+  var CANCEL_WORDS = /* @__PURE__ */ new Set(["abbrechen", "abbruch", "stopp", "stop"]);
+  function findClosing(text2, colleague) {
+    const words = [...String(text2).matchAll(/[\p{L}]+/gu)];
+    for (let i3 = 0; i3 < words.length; i3 += 1) {
+      const word = plain(words[i3][0]);
+      const kind = END_WORDS.has(word) ? "end" : CANCEL_WORDS.has(word) ? "cancel" : null;
+      if (!kind) continue;
+      const named = (w3) => w3 && colleagueFor(plain(w3[0]), [colleague]) !== null;
+      const nameAt = named(words[i3 - 1]) ? i3 - 1 : named(words[i3 + 1]) ? i3 : -1;
+      if (nameAt < 0) continue;
+      const first = named(words[i3 - 1]) ? words[i3 - 1] : words[i3];
+      return { kind, before: String(text2).slice(0, first.index).replace(/[\s,.:;!?–—-]+$/, "").trim() };
+    }
+    return null;
+  }
+  function createWakeListener({ colleagues, now = Date.now, followUpMs = 2e4, collectMs = 5 * 60 * 1e3 }) {
+    const waiting = /* @__PURE__ */ new Map();
+    let session = null;
+    const ask = (speaker, colleague, parts) => ({ kind: "ask", speaker, colleague, request: parts.join("\n") });
+    function begin(speaker, colleague, text2, t4) {
+      const dictation = /^diktat\b[\s,.:;!?–—-]*/iu.exec(text2);
+      const request = dictation ? text2.slice(dictation[0].length).trim() : text2;
+      if (!dictation && request && !isOpen(request)) return ask(speaker, colleague, [request]);
+      session = { speaker, colleague, parts: request ? [request] : [], since: t4 };
+      return { kind: "listening", speaker, colleague };
+    }
+    return {
+      // Who is being dictated to right now, or null.
+      active() {
+        if (session && now() - session.since > collectMs) session = null;
+        return session ? { speaker: session.speaker, colleague: session.colleague } : null;
+      },
+      // One transcript line in; out: { kind: 'ask', speaker, colleague, request },
+      // { kind: 'listening', ... } when a collecting phase opens, { kind: 'cancelled' },
+      // or null while nothing happens.
+      feed({ speaker, text: text2 }) {
+        const t4 = now();
+        for (const [who, w3] of waiting) if (t4 - w3.since > followUpMs) waiting.delete(who);
+        if (!this.active()) session = null;
+        if (session) {
+          const closing = findClosing(text2, session.colleague);
+          const said = closing ? closing.before : text2.trim();
+          if (said) session.parts.push(speaker === session.speaker ? said : `${speaker}: ${said}`);
+          if (!closing) return null;
+          const done = session;
+          session = null;
+          if (closing.kind === "cancel" || !done.parts.length) return { kind: "cancelled", speaker: done.speaker, colleague: done.colleague };
+          return ask(done.speaker, done.colleague, done.parts);
+        }
+        const wake = findWake(text2, colleagues());
+        if (wake) {
+          waiting.delete(speaker);
+          const closing = findClosing(wake.request, wake.colleague);
+          if (closing) return closing.kind === "end" && closing.before ? ask(speaker, wake.colleague, [closing.before]) : null;
+          if (wordCount(wake.request) < MIN_REQUEST_WORDS && !/^diktat\b/iu.test(wake.request)) {
+            waiting.set(speaker, { colleague: wake.colleague, request: wake.request, since: t4 });
+            return null;
+          }
+          return begin(speaker, wake.colleague, wake.request, t4);
+        }
+        const pending = waiting.get(speaker);
+        if (!pending) return null;
+        waiting.delete(speaker);
+        return begin(speaker, pending.colleague, [pending.request, text2.trim()].filter(Boolean).join(" "), t4);
+      }
+    };
   }
 
   // chat/src/app.js
@@ -6578,6 +7088,14 @@
     themeChoiceEl.addEventListener("change", (event) => {
       applyTheme(writeThemePreference(event.target.value));
       redrawDiagrams();
+    });
+  }
+  {
+    const input2 = document.getElementById("hide-activity-input");
+    input2.checked = applyHideActivity(readHideActivity());
+    input2.addEventListener("change", () => {
+      applyHideActivity(writeHideActivity(input2.checked));
+      if (isNearBottom()) scrollMessagesToBottom();
     });
   }
   var usageLimitsEl = document.getElementById("usage-limits");
@@ -6687,12 +7205,19 @@
   }
   var BASE_TITLE = document.title;
   function refreshUnreadTitle() {
-    document.title = unreadConversations.size > 0 ? `(${unreadConversations.size}) ${BASE_TITLE}` : BASE_TITLE;
+    const addressed = unreadMentionCount();
+    const mark = addressed ? `(@${addressed}) ` : unreadConversations.size > 0 ? `(${unreadConversations.size}) ` : "";
+    document.title = `${mark}${BASE_TITLE}`;
   }
   var channelsById = /* @__PURE__ */ new Map();
   var limitWarnings = /* @__PURE__ */ new Map();
   var channelMessages = /* @__PURE__ */ new Map();
   var channelTyping = /* @__PURE__ */ new Map();
+  var peopleTyping = /* @__PURE__ */ new Map();
+  var PERSON_TYPING_MS = 5e3;
+  var remoteAgentTyping = /* @__PURE__ */ new Map();
+  var AGENT_TYPING_MS = 45e3;
+  var lastTypingSentAt = 0;
   var channelStreaming = /* @__PURE__ */ new Map();
   var channelThinkingStreaming = /* @__PURE__ */ new Map();
   var channelPendingTrail = /* @__PURE__ */ new Map();
@@ -7638,6 +8163,7 @@
   }
   async function startOrJoinRoomCall(channelId) {
     if (call.state().joined) return;
+    callSounds.prime();
     const starting = !call.state().runningWithout;
     try {
       await call.join();
@@ -7645,6 +8171,8 @@
       window.alert(`Could not start the camera or microphone: ${err.message}`);
       return;
     }
+    if (callBlurPreference.get()) call.setBlur(true);
+    if (callNoisePreference.get()) call.setNoiseFilter(true);
     if (starting) {
       socket.send(JSON.stringify({ type: "channel_message", channelId, text: "Started a video call. Tap the camera in #team to join.", attachments: [] }));
     }
@@ -8957,6 +9485,14 @@
       return;
     }
     if (update.type === "call_signal") {
+      if (update.data?.kind === "typing") {
+        noteTypingPerson(update.from);
+        return;
+      }
+      if (update.data?.kind === "agent_typing" && update.data.agent?.id) {
+        noteTypingAgent(update.data.agent, Boolean(update.data.active));
+        return;
+      }
       call.onSignal(update.from, update.data);
       return;
     }
@@ -8979,9 +9515,58 @@
       }
       return;
     }
+    if (update.type === "room_artifact_deleted") {
+      for (const [channelId, list2] of channelMessages) {
+        const kept = list2.filter((m4) => !(m4.roomId != null && (update.messageIds || []).includes(m4.roomId)));
+        if (kept.length !== list2.length) channelMessages.set(channelId, kept);
+      }
+      if (!artifactViewerEl.hidden && artifactViewerEl.dataset.artifactId === String(update.id)) closeArtifact();
+      if (activeChannelId && channelsById.get(activeChannelId)?.room) renderChannelMessages();
+      refreshCallChat();
+      return;
+    }
+    if (update.type === "room_receipt") {
+      const room = roomChannelOf()?.room;
+      if (room) {
+        const known = (room.receipts ||= []).find((r3) => r3.reader.id === update.reader.id);
+        if (known) Object.assign(known, { upTo: Math.max(known.upTo, update.upTo), at: update.at });
+        else room.receipts.push({ reader: update.reader, upTo: update.upTo, at: update.at });
+        if (activeChannelId === roomChannelOf().id) renderChannelMessages();
+        refreshCallChat();
+      }
+      return;
+    }
+    if (update.type === "room_cursor") {
+      roomReadSent = Math.max(roomReadSent, update.upTo);
+      return;
+    }
+    if (update.type === "room_unread") {
+      const room = roomChannelOf()?.room;
+      if (room) {
+        room.unreadMentions = update.unreadMentions;
+        room.firstUnreadMention = update.firstUnreadMention;
+        renderSidebar();
+        refreshUnreadTitle();
+        updateUnreadMentionBar();
+        if (call.state().joined) renderCall(call.state());
+      }
+      return;
+    }
     if (update.type === "room_state") {
       for (const channel of channelsById.values()) {
-        if (channel.room) channel.room = { connected: update.connected, members: update.members || channel.room.members, you: update.you || channel.room.you };
+        if (!channel.room) continue;
+        channel.room = {
+          ...channel.room,
+          connected: update.connected,
+          members: update.members || channel.room.members,
+          you: update.you || channel.room.you,
+          ...update.synced ? { receipts: update.receipts || [], unreadMentions: update.unreadMentions || 0, firstUnreadMention: update.firstUnreadMention ?? null } : {}
+        };
+      }
+      if (update.synced) {
+        roomReadSent = update.readUpTo || 0;
+        renderSidebar();
+        refreshUnreadTitle();
       }
       if (activeChannelId && channelsById.get(activeChannelId)?.room) {
         renderPaneHeader();
@@ -9061,6 +9646,7 @@
         if (permission.requestId !== update.requestId) continue;
         channelPendingPermission.delete(key2);
         if (activeChannelId) renderChannelMessages();
+        if (call.state().joined) renderCall(call.state());
       }
       return;
     }
@@ -9071,6 +9657,10 @@
         ...a3,
         dataUrl: a3.url || `data:${a3.mimeType};base64,${a3.data}`
       }));
+      if (awaitingTranscriptEcho && update.artifact && update.senderId === "you" && update.text === awaitingTranscriptEcho) {
+        awaitingTranscriptEcho = null;
+        clearTranscriptBackup();
+      }
       const trail = channelPendingTrail.get(update.senderId) || [];
       if (channelThinkingStreaming.has(update.senderId)) {
         trail.push({ kind: "thinking", text: channelThinkingStreaming.get(update.senderId).text });
@@ -9110,6 +9700,11 @@
         renderSidebar();
       }
       if (update.channelId === activeChannelId) renderChannelMessages({ forceScrollToBottom: update.senderId === "you" });
+      if ((update.senderId?.startsWith("human:") && peopleTyping.delete(update.senderId.slice(6))) | remoteAgentTyping.delete(update.senderId)) typingChanged();
+      if (call.state().joined && update.channelId === callChatId()) {
+        if (!callChatOpen && update.senderId !== "you" && update.senderId !== "system") callChatUnread += 1;
+        renderCall(call.state());
+      }
       return;
     }
     if (update.type === "session_info" || update.type === "usage") {
@@ -9138,6 +9733,7 @@
           else channelTyping.delete(colleagueId2);
           if (!update.active) settleChannelIfIdle(channelId);
           renderSidebar();
+          refreshCallChat();
           break;
         case "delta":
           channelStreaming.set(colleagueId2, {
@@ -9169,11 +9765,13 @@
         }
         case "permission_request":
           channelPendingPermission.set(channelKey(colleagueId2, channelId), { channelId, ...update });
+          if (call.state().joined && !callChatOpen) renderCall(call.state());
           break;
         default:
           return;
       }
       if (channelId === activeChannelId) renderChannelMessages();
+      refreshCallChat();
       return;
     }
     const { colleagueId, sessionId } = update;
@@ -9442,6 +10040,8 @@
   var callSpotlight = null;
   var callMinimized = false;
   var callPipWindow = null;
+  var callPopWindow = null;
+  var callPopRoot = null;
   function roomMemberName(memberId) {
     for (const channel of channelsById.values()) {
       const member = channel.room?.members?.find((m4) => m4.id === memberId);
@@ -9460,6 +10060,13 @@
       video2.setAttribute("playsinline", "");
       const caption = document.createElement("figcaption");
       tile.append(video2, caption);
+      const showSize = () => {
+        const size = video2.videoWidth ? ` \xB7 ${video2.videoWidth}\xD7${video2.videoHeight}` : "";
+        caption.textContent = `${tile.dataset.label || ""}${size}`;
+      };
+      video2.addEventListener("loadedmetadata", showSize);
+      video2.addEventListener("resize", showSize);
+      tile.showSize = showSize;
       callVideos.set(keyName, tile);
     }
     const video = tile.querySelector("video");
@@ -9471,7 +10078,8 @@
     video.classList.toggle("call-tile__video--mirrored", mirrored);
     video.classList.toggle("call-tile__video--screen", screen);
     if (stream && video.srcObject !== stream) video.srcObject = stream;
-    tile.querySelector("figcaption").textContent = label;
+    tile.dataset.label = label;
+    tile.showSize();
     return tile;
   }
   var screenTileKey = (peer) => peer.screenStream ? `${peer.key}:screen` : peer.key;
@@ -9493,6 +10101,43 @@
     } catch {
     }
   }
+  function openCallPopout() {
+    if (callPopWindow && !callPopWindow.closed) {
+      callPopWindow.focus();
+      return;
+    }
+    const win = window.open("", "hire-juno-call", "popup=yes,width=1000,height=680");
+    if (!win) {
+      callPopupBlocked = true;
+      renderCall(call.state());
+      return;
+    }
+    callPopupBlocked = false;
+    callPipWindow?.close();
+    win.document.title = "Call";
+    win.document.body.style.margin = "0";
+    for (const node of document.querySelectorAll('link[rel="stylesheet"], style')) {
+      const copy = node.cloneNode(true);
+      if (copy.tagName === "LINK") copy.href = node.href;
+      win.document.head.appendChild(copy);
+    }
+    const theme = document.documentElement.getAttribute("data-theme");
+    if (theme) win.document.documentElement.setAttribute("data-theme", theme);
+    const root = win.document.createElement("div");
+    root.id = "call-overlay";
+    win.document.body.appendChild(root);
+    callPopWindow = win;
+    callPopRoot = root;
+    win.addEventListener("pagehide", () => {
+      if (callPopWindow !== win) return;
+      callPopWindow = null;
+      callPopRoot = null;
+      renderCall(call.state());
+    });
+    renderCall(call.state());
+  }
+  window.addEventListener("pagehide", () => callPopWindow?.close());
+  var callPopupBlocked = false;
   async function openCallWindow() {
     if (callPipWindow) return;
     if (!window.documentPictureInPicture) {
@@ -9556,12 +10201,395 @@
     });
   } catch {
   }
+  function announceTyping() {
+    const now = Date.now();
+    if (now - lastTypingSentAt < 3e3 || socket.readyState !== WebSocket.OPEN) return;
+    lastTypingSentAt = now;
+    socket.send(JSON.stringify({ type: "call_signal", to: "*", data: { kind: "typing", tab: "typing" } }));
+  }
+  function noteTypingPerson(memberId) {
+    const you = [...channelsById.values()].find((c3) => c3.room)?.room?.you?.id;
+    if (!memberId || memberId === you) return;
+    peopleTyping.set(memberId, Date.now() + PERSON_TYPING_MS);
+    typingChanged();
+    setTimeout(() => {
+      if ((peopleTyping.get(memberId) || 0) <= Date.now()) {
+        peopleTyping.delete(memberId);
+        typingChanged();
+      }
+    }, PERSON_TYPING_MS + 100);
+  }
+  function noteTypingAgent(agent, active) {
+    if (active) {
+      remoteAgentTyping.set(agent.id, { name: String(agent.name || agent.id), until: Date.now() + AGENT_TYPING_MS });
+      setTimeout(() => {
+        if ((remoteAgentTyping.get(agent.id)?.until || 0) <= Date.now()) {
+          remoteAgentTyping.delete(agent.id);
+          typingChanged();
+        }
+      }, AGENT_TYPING_MS + 100);
+    } else {
+      remoteAgentTyping.delete(agent.id);
+    }
+    typingChanged();
+  }
+  function typingChanged() {
+    refreshCallChat();
+    if (channelsById.get(activeChannelId)?.room) renderChannelMessages();
+  }
+  function othersTypingNames() {
+    const now = Date.now();
+    const people = [...peopleTyping].filter(([, until]) => until > now).map(([id]) => roomMemberName(id));
+    const agents = [...remoteAgentTyping].filter(([id, a3]) => a3.until > now && !channelTyping.has(id)).map(([, a3]) => a3.name);
+    return [...people, ...agents];
+  }
+  function roomTypingNames(channelId) {
+    const colleagues = [...channelTyping].filter(([, ch]) => ch === channelId).map(([id]) => colleaguesById.get(id)?.name || id);
+    return [...othersTypingNames(), ...colleagues];
+  }
+  var typingLine = (names) => names.length ? `${names.join(", ")} ${names.length > 1 ? "are" : "is"} typing\u2026` : "";
+  var roomChannelOf = () => [...channelsById.values()].find((c3) => c3.room) || null;
+  var roomReadSent = 0;
+  var roomReadTimer = null;
+  function newestSeenIn(container) {
+    if (!container?.isConnected) return 0;
+    const box = container.getBoundingClientRect();
+    if (!box.height) return 0;
+    let newest = 0;
+    for (const el of container.querySelectorAll("[data-read-id]")) {
+      const r3 = el.getBoundingClientRect();
+      if (r3.top < box.bottom - 8 && r3.bottom > box.top + 8) newest = Math.max(newest, Number(el.dataset.readId) || 0);
+    }
+    return newest;
+  }
+  function roomSeenUpTo() {
+    const channel = roomChannelOf();
+    if (!channel) return 0;
+    const shown = (container) => container?.isConnected && container.ownerDocument.visibilityState === "visible" && container.ownerDocument.hasFocus();
+    const { joined } = call.state();
+    let seen = 0;
+    const paneVisible = activeChannelId === channel.id && (!joined || callMinimized || callPopWindow);
+    if (paneVisible && shown(messagesEl)) seen = newestSeenIn(messagesEl);
+    if (joined && callChatOpen && shown(callChatEl?.list)) seen = Math.max(seen, newestSeenIn(callChatEl.list));
+    return seen;
+  }
+  function scheduleRoomRead() {
+    if (roomReadTimer) return;
+    roomReadTimer = setTimeout(() => {
+      roomReadTimer = null;
+      const upTo = roomSeenUpTo();
+      if (upTo > roomReadSent && socket.readyState === WebSocket.OPEN) {
+        roomReadSent = upTo;
+        socket.send(JSON.stringify({ type: "room_read", upTo }));
+      }
+    }, 400);
+  }
+  window.addEventListener("focus", scheduleRoomRead);
+  document.addEventListener("visibilitychange", scheduleRoomRead);
+  function receiptLine(item) {
+    const room = roomChannelOf()?.room;
+    if (!room?.you || item.senderId !== "you" || item.roomId == null) return null;
+    const others = (room.members || []).filter((m4) => m4.id !== room.you.id);
+    const readers = (room.receipts || []).filter((r3) => r3.upTo >= item.roomId).map((r3) => r3.reader.name);
+    const parts = [];
+    if (others.length && readers.length === others.length) parts.push("Read by everyone");
+    else if (readers.length) parts.push(`Read by ${readers.join(", ")}`);
+    const handles = new Set([...String(item.text || "").matchAll(/@([a-z][a-z0-9_-]*)/gi)].map((m4) => m4[1].toLowerCase()));
+    const waiting = others.filter((m4) => handles.has(personHandle(m4.name)) && !readers.includes(m4.name)).map((m4) => m4.name);
+    if (waiting.length) parts.push(`Not read yet: ${waiting.join(", ")}`);
+    return parts.length ? parts.join(" \xB7 ") : null;
+  }
+  var unreadMentionCount = () => roomChannelOf()?.room?.unreadMentions || 0;
+  var unreadMentionBarEl = document.getElementById("unread-mention");
+  function updateUnreadMentionBar() {
+    const room = roomChannelOf();
+    const count = unreadMentionCount();
+    const here = Boolean(room) && activeChannelId === room.id;
+    const first = here && count ? messagesEl.querySelector(`.message[data-room-id="${Number(room.room.firstUnreadMention)}"]`) : null;
+    const box = messagesEl.getBoundingClientRect();
+    const inView = first ? first.getBoundingClientRect().top < box.bottom - 8 : false;
+    unreadMentionBarEl.hidden = !(here && count && !inView);
+    unreadMentionBarEl.textContent = count === 1 ? "Addressed to you, not read yet" : `${count} addressed to you, not read yet`;
+  }
+  unreadMentionBarEl.addEventListener("click", () => {
+    const id = roomChannelOf()?.room?.firstUnreadMention;
+    if (id != null) jumpToRoomMessage(id);
+  });
+  messagesEl.addEventListener("scroll", () => {
+    scheduleRoomRead();
+    updateUnreadMentionBar();
+  }, { passive: true });
+  var CALL_ICON_PATHS = {
+    mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><line x1="12" y1="18" x2="12" y2="21"/>',
+    micOff: '<path d="M15 9.3V6a3 3 0 0 0-5.7-1.3"/><path d="M9 9v2a3 3 0 0 0 4.6 2.5"/><path d="M19 11a7 7 0 0 1-1.1 3.8"/><path d="M5 11a7 7 0 0 0 10.8 5.9"/><line x1="12" y1="18" x2="12" y2="21"/><line x1="3" y1="3" x2="21" y2="21"/>',
+    cam: '<rect x="2" y="6" width="14" height="12" rx="2"/><path d="M16 10l6-3v10l-6-3z"/>',
+    camOff: '<path d="M10.5 6H14a2 2 0 0 1 2 2v3.5l6-4.5v10"/><path d="M16 16v0a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h1"/><line x1="2" y1="2" x2="22" y2="22"/>',
+    share: '<rect x="2" y="4" width="20" height="13" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="12" y1="13.5" x2="12" y2="7.5"/><polyline points="9.5 10 12 7.5 14.5 10"/>',
+    transcript: '<rect x="3" y="5" width="18" height="14" rx="2"/><line x1="7" y1="10" x2="13" y2="10"/><line x1="15.5" y1="10" x2="17" y2="10"/><line x1="7" y1="14" x2="9" y2="14"/><line x1="11.5" y1="14" x2="17" y2="14"/>',
+    chat: '<path d="M4 4h16v12H8l-4 4V4z"/><line x1="8" y1="9" x2="16" y2="9"/><line x1="8" y1="13" x2="13" y2="13"/>',
+    settings: '<line x1="5" y1="4" x2="5" y2="20"/><circle cx="5" cy="9" r="2"/><line x1="12" y1="4" x2="12" y2="20"/><circle cx="12" cy="15" r="2"/><line x1="19" y1="4" x2="19" y2="20"/><circle cx="19" cy="7" r="2"/>',
+    leave: '<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><polyline points="10 17 5 12 10 7"/><line x1="5" y1="12" x2="15" y2="12"/>',
+    minimize: '<polyline points="6 9 12 15 18 9"/>',
+    popout: '<path d="M14 4h6v6"/><line x1="20" y1="4" x2="11" y2="13"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+    pip: '<rect x="2" y="4" width="20" height="16" rx="2"/><rect x="12" y="12" width="7" height="5" rx="1"/>',
+    back: '<polyline points="9 14 4 9 9 4"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>',
+    expand: '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',
+    close: '<line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/>'
+  };
+  var callIcon = (name) => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${CALL_ICON_PATHS[name]}</svg>`;
+  function callControl({ key, icon, label, caption = label, onClick, tone = "", iconOnly = false }) {
+    const b2 = document.createElement("button");
+    b2.type = "button";
+    b2.className = ["call-control", ...tone.split(" ").filter(Boolean).map((t4) => `call-control--${t4}`)].join(" ");
+    b2.dataset.callControl = key;
+    b2.setAttribute("aria-label", label);
+    if (iconOnly) b2.title = label;
+    const iconBox = document.createElement("span");
+    iconBox.className = "call-control__icon";
+    iconBox.innerHTML = callIcon(icon);
+    b2.appendChild(iconBox);
+    if (!iconOnly) {
+      const text2 = document.createElement("span");
+      text2.className = "call-control__label";
+      text2.textContent = caption;
+      b2.appendChild(text2);
+    }
+    b2.addEventListener("click", onClick);
+    return b2;
+  }
+  var callFocusWanted = null;
+  function focusedCallControl() {
+    for (const doc of [document, callPopWindow?.document, callPipWindow?.document]) {
+      const key = doc?.activeElement?.dataset?.callControl;
+      if (key) return key;
+    }
+    return null;
+  }
+  function restoreCallControlFocus(root, key) {
+    if (!root || !key) return;
+    root.querySelector(`[data-call-control="${key}"]`)?.focus();
+  }
+  var callSettingsOpen = false;
+  var callSettingsEl = null;
+  function callSettingsPanel(state) {
+    if (!callSettingsEl) {
+      const panel = document.createElement("section");
+      panel.className = "call-settings";
+      panel.id = "call-settings";
+      panel.setAttribute("aria-labelledby", "call-settings-title");
+      const title = document.createElement("h2");
+      title.className = "call-settings__title";
+      title.id = "call-settings-title";
+      title.textContent = "Audio and video";
+      const field = (labelText, presets, key) => {
+        const label = document.createElement("label");
+        label.className = "call-settings__field";
+        const name = document.createElement("span");
+        name.textContent = labelText;
+        const select = document.createElement("select");
+        for (const [value, preset] of Object.entries(presets)) {
+          const option = document.createElement("option");
+          option.value = value;
+          option.textContent = preset.label;
+          select.appendChild(option);
+        }
+        select.addEventListener("change", () => {
+          const next = { ...call.state().quality, [key]: select.value };
+          callQualityPreference.set(next);
+          call.setQuality(next);
+        });
+        label.append(name, select);
+        return { label, select };
+      };
+      const toggle = (labelText, onChange) => {
+        const label = document.createElement("label");
+        label.className = "call-settings__toggle";
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        const name = document.createElement("span");
+        name.textContent = labelText;
+        const note = document.createElement("small");
+        note.className = "call-settings__note";
+        box.addEventListener("change", () => onChange(box.checked));
+        label.append(box, name, note);
+        return { label, box, note };
+      };
+      const video = field("Video quality", VIDEO_PRESETS, "video");
+      const sound = field("Sound quality", AUDIO_PRESETS, "audio");
+      const noise = toggle("Noise filter", (on) => {
+        callNoisePreference.set(on);
+        call.setNoiseFilter(on);
+      });
+      const blur = toggle("Blur background", (on) => {
+        callBlurPreference.set(on);
+        call.setBlur(on);
+      });
+      const sounds = toggle("Call sounds", (on) => {
+        callSoundsPreference.set(on);
+        if (on) {
+          callSounds.prime();
+          callSounds.play("unmute");
+        }
+      });
+      const hint = document.createElement("small");
+      hint.className = "call-settings__hint";
+      hint.textContent = "Everyone in the call is sent your picture separately: higher quality uses more of your upload.";
+      panel.append(title, video.label, sound.label, noise.label, blur.label, sounds.label, hint);
+      panel.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape") return;
+        event.stopPropagation();
+        callSettingsOpen = false;
+        callFocusWanted = "settings";
+        renderCall(call.state());
+      });
+      Object.assign(panel, { videoSelect: video.select, soundSelect: sound.select, noise, blur, sounds });
+      callSettingsEl = panel;
+    }
+    const p3 = callSettingsEl;
+    p3.videoSelect.value = state.quality.video;
+    p3.soundSelect.value = state.quality.audio;
+    const showToggle = (t4, available, on, busy, failed) => {
+      t4.label.hidden = !available;
+      t4.box.checked = on;
+      t4.box.disabled = busy;
+      t4.note.textContent = busy ? "Loading\u2026" : failed ? "Could not start. Try again." : "";
+      t4.label.classList.toggle("call-settings__toggle--failed", Boolean(failed && !busy));
+    };
+    showToggle(p3.noise, state.canFilterNoise, state.noiseOn, state.noiseBusy, state.noiseFailed);
+    showToggle(p3.blur, state.canBlur, state.blurOn, state.blurBusy, state.blurFailed);
+    showToggle(p3.sounds, true, callSoundsPreference.get(), false, false);
+    return p3;
+  }
+  var callChatOpen = false;
+  var callChatUnread = 0;
+  var callChatEl = null;
+  var callChatId = () => [...channelsById.values()].find((c3) => c3.room)?.id || null;
+  function sendCallChat() {
+    const id = callChatId();
+    const ta = callChatEl?.ta;
+    const text2 = ta?.value.trim();
+    if (!id || !text2 || socket.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify({ type: "channel_message", channelId: id, text: text2, attachments: [] }));
+    ta.value = "";
+  }
+  function callChatPanel() {
+    if (!callChatEl) {
+      const panel = document.createElement("aside");
+      panel.className = "call-chat";
+      const head = document.createElement("div");
+      head.className = "call-chat__head";
+      const title = document.createElement("span");
+      title.textContent = "#team";
+      const close = document.createElement("button");
+      close.type = "button";
+      close.className = "call-chat__close";
+      close.setAttribute("aria-label", "Close chat");
+      close.title = "Close chat";
+      close.innerHTML = callIcon("close");
+      close.addEventListener("click", () => {
+        callChatOpen = false;
+        callFocusWanted = "chat";
+        renderCall(call.state());
+      });
+      head.append(title, close);
+      const list2 = document.createElement("div");
+      list2.className = "call-chat__list";
+      panel.stick = true;
+      list2.addEventListener("scroll", () => {
+        panel.stick = list2.scrollHeight - list2.scrollTop - list2.clientHeight < 80;
+        scheduleRoomRead();
+      });
+      const form2 = document.createElement("form");
+      form2.className = "call-chat__form";
+      const ta = document.createElement("textarea");
+      ta.rows = 2;
+      ta.placeholder = "Message #team\u2026 (@name brings a colleague in)";
+      ta.addEventListener("input", announceTyping);
+      ta.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+          event.preventDefault();
+          sendCallChat();
+        }
+      });
+      const send = document.createElement("button");
+      send.type = "submit";
+      send.textContent = "Send";
+      form2.append(ta, send);
+      form2.addEventListener("submit", (event) => {
+        event.preventDefault();
+        sendCallChat();
+      });
+      panel.append(head, list2, form2);
+      panel.list = list2;
+      panel.ta = ta;
+      callChatEl = panel;
+    }
+    const id = callChatId();
+    const youId = channelsById.get(id)?.room?.you?.id || null;
+    const items = (channelMessages.get(id) || []).filter((item) => !item.pending).slice(-60);
+    const liveReplies = [...channelStreaming].filter(([, partial]) => partial.channelId === id && partial.text).map(([colleagueId, partial]) => ({ colleagueId, text: partial.text }));
+    const permissions = [...channelPendingPermission.values()].filter((p3) => p3.channelId === id);
+    R(
+      m2`<${S}>
+      ${items.map((item, i3) => {
+        const isYou = item.senderId === "you";
+        const isSystem = item.senderId === "system";
+        const sender = isYou || isSystem ? null : colleaguesById.get(item.senderId) || (item.senderName ? { id: item.senderId, name: item.senderName, hasAvatar: false } : null);
+        return m2`<${MessageRow}
+          key=${item.roomId ?? `i${i3}`}
+          role=${isYou ? "you" : isSystem ? "system" : "colleague"}
+          avatarColleague=${sender}
+          accent=${item.senderId.startsWith("human:") ? personColor(item.senderId) : null}
+          nameTag=${item.senderName || sender?.name || null}
+          item=${{ ...item, trail: void 0 }}
+          toolText=${item.text}
+          onToggle=${() => {
+        }}
+          onToggleTrailEntry=${() => {
+        }}
+          roomYouId=${youId}
+          receipt=${receiptLine(item)}
+        />`;
+      })}
+      ${liveReplies.map(({ colleagueId, text: text2 }) => m2`<${StreamingRow}
+        key=${`live-${colleagueId}`}
+        role="colleague"
+        colleague=${colleaguesById.get(colleagueId)}
+        nameTag=${colleaguesById.get(colleagueId)?.name || colleagueId}
+        text=${text2}
+      />`)}
+      ${typingLine(roomTypingNames(id)) ? m2`<div class="typing-indicator" role="status">${typingLine(roomTypingNames(id))}</div>` : null}
+      ${permissions.map((permission) => m2`<${PermissionCard}
+        key=${channelKey(permission.colleagueId, permission.channelId)}
+        permission=${permission}
+        colleagueId=${permission.colleagueId}
+        isChannel=${true}
+      />`)}
+    <//>`,
+      callChatEl.list
+    );
+    if (callChatEl.stick) callChatEl.list.scrollTop = callChatEl.list.scrollHeight;
+    scheduleRoomRead();
+    return callChatEl;
+  }
+  function callChatWaitsForYou() {
+    const id = callChatId();
+    return [...channelPendingPermission.values()].some((p3) => p3.channelId === id);
+  }
+  function refreshCallChat() {
+    if (callChatOpen && callChatEl?.isConnected && callChatId()) callChatPanel();
+  }
   function renderCall(state) {
     if (activeChannelId && channelsById.get(activeChannelId)?.room) renderPaneHeader();
     callOverlayEl.hidden = !state.joined;
     if (!state.joined) {
       callPipWindow?.close();
       callPipWindow = null;
+      callPopWindow?.close();
+      callPopWindow = null;
+      callPopRoot = null;
+      callChatOpen = false;
+      callChatUnread = 0;
       callOverlayEl.innerHTML = "";
       callVideos.clear();
       return;
@@ -9596,20 +10624,40 @@
     }
     const sharing = state.peers.find((p3) => p3.sharing);
     const big = callSpotlight || (sharing ? screenTileKey(sharing) : null);
-    const control = (label, active, onClick, extra = "") => {
-      const b2 = document.createElement("button");
-      b2.type = "button";
-      b2.className = `call-control${active ? "" : " call-control--off"}${extra}`;
-      b2.textContent = label;
-      b2.addEventListener("click", onClick);
-      return b2;
-    };
+    const focusKey = callFocusWanted || focusedCallControl();
+    callFocusWanted = null;
     const leave = async () => {
       if (transcriber.state().running) await finishTranscript();
       callMinimized = false;
       callPipWindow?.close();
+      callPopWindow?.close();
       call.leave();
     };
+    const micControl = (iconOnly = false) => callControl({
+      key: "mic",
+      icon: state.micOn ? "mic" : "micOff",
+      label: state.micOn ? "Mute" : "Unmute",
+      tone: state.micOn ? "" : "muted",
+      onClick: () => call.toggleMic(),
+      iconOnly
+    });
+    const camControl = (iconOnly = false) => callControl({
+      key: "cam",
+      icon: state.camOn ? "cam" : "camOff",
+      label: state.camOn ? "Camera off" : "Camera on",
+      caption: state.camOn ? "Stop video" : "Start video",
+      tone: state.camOn ? "" : "muted",
+      onClick: () => call.toggleCam(),
+      iconOnly
+    });
+    const leaveControl = (iconOnly = false) => callControl({
+      key: "leave",
+      icon: "leave",
+      label: "Leave",
+      tone: "leave",
+      onClick: leave,
+      iconOnly
+    });
     const ts = transcriber.state();
     if (ts.running) {
       transcriber.sync([
@@ -9619,36 +10667,39 @@
     }
     const mainKey = big || state.peers[0]?.key || "local";
     if (callPipWindow) {
-      const back = () => callPipWindow?.close();
       const bar = document.createElement("div");
       bar.className = "call-mini__bar";
       bar.append(
-        control("Back", true, back),
-        control(state.micOn ? "Mute" : "Unmute", state.micOn, () => call.toggleMic()),
-        control(state.camOn ? "Cam off" : "Cam on", state.camOn, () => call.toggleCam()),
-        control("Leave", true, leave, " call-control--leave")
+        callControl({ key: "back", icon: "back", label: "Back to the page", onClick: () => callPipWindow?.close(), iconOnly: true }),
+        micControl(true),
+        camControl(true),
+        leaveControl(true)
       );
       callPipWindow.document.body.replaceChildren(compactCallStage(tiles, mainKey, () => {
       }), bar);
       callOverlayEl.hidden = true;
       callOverlayEl.replaceChildren();
+      restoreCallControlFocus(callPipWindow.document.body, focusKey);
       resumeCallVideos(tiles);
       return;
     }
-    callOverlayEl.classList.toggle("call-overlay--mini", callMinimized);
-    if (callMinimized) {
+    const inPop = Boolean(callPopWindow && !callPopWindow.closed && callPopRoot);
+    callOverlayEl.classList.toggle("call-overlay--mini", callMinimized && !inPop);
+    if (callMinimized && !inPop) {
       const expand = () => {
         callMinimized = false;
+        callFocusWanted = "minimize";
         renderCall(call.state());
       };
       const bar = document.createElement("div");
       bar.className = "call-mini__bar";
       bar.append(
-        control("Expand", true, expand),
-        control(state.micOn ? "Mute" : "Unmute", state.micOn, () => call.toggleMic()),
-        control("Leave", true, leave, " call-control--leave")
+        callControl({ key: "expand", icon: "expand", label: "Expand the call", onClick: expand, iconOnly: true }),
+        micControl(true),
+        leaveControl(true)
       );
       callOverlayEl.replaceChildren(compactCallStage(tiles, mainKey, expand), bar);
+      restoreCallControlFocus(callOverlayEl, focusKey);
       resumeCallVideos(tiles);
       return;
     }
@@ -9666,42 +10717,154 @@
       stage.className = `call-grid call-grid--${Math.min(tiles.size, 4)}`;
       for (const tile of tiles.values()) stage.appendChild(tile);
     }
-    const controls = document.createElement("div");
-    controls.className = "call-controls";
+    const topbar = document.createElement("div");
+    topbar.className = "call-topbar";
     const pipVideo = pictureInPictureVideo();
     const pipAvailable = Boolean(window.documentPictureInPicture) || Boolean(pipVideo && (document.pictureInPictureEnabled || pipVideo.webkitSupportsPresentationMode?.("picture-in-picture")));
-    controls.append(
-      control("Minimize", true, () => {
-        callMinimized = true;
-        renderCall(call.state());
-      }),
-      ...pipAvailable ? [control("Small window", true, () => openCallWindow())] : [],
-      control(state.micOn ? "Mute" : "Unmute", state.micOn, () => call.toggleMic()),
-      control(state.camOn ? "Camera off" : "Camera on", state.camOn, () => call.toggleCam()),
-      ...state.canShareScreen ? [control(state.screen ? "Stop sharing" : "Share screen", !state.screen, () => {
-        (state.screen ? call.stopScreen() : call.shareScreen()).catch(() => {
-        });
-      })] : [],
-      control("Leave", true, leave, " call-control--leave")
-    );
-    const canTranscribe = !/iPhone|iPad|Android/.test(navigator.userAgent);
-    if (canTranscribe && (ts.running || !state.transcribedBy.length)) {
-      controls.append(control(
-        ts.running ? "Stop transcript" : ts.progress != null ? `Loading model ${ts.progress}%` : "Transcribe",
-        !ts.running,
-        () => toggleTranscript()
-      ));
+    const spacer = document.createElement("span");
+    spacer.className = "call-topbar__spacer";
+    const writing = transcriber.state().running ? "this device" : state.transcribedBy.map(roomMemberName).join(", ");
+    let recordingBadge = null;
+    if (writing) {
+      recordingBadge = document.createElement("span");
+      recordingBadge.className = "call-topbar__badge";
+      recordingBadge.setAttribute("role", "status");
+      recordingBadge.textContent = `Transcript running (${writing})`;
     }
+    if (inPop) {
+      topbar.append(callControl({ key: "back", icon: "back", label: "Back to the page", caption: "Back to page", onClick: () => callPopWindow?.close() }), ...recordingBadge ? [recordingBadge] : []);
+    } else {
+      topbar.append(
+        callControl({ key: "minimize", icon: "minimize", label: "Minimize", onClick: () => {
+          callMinimized = true;
+          callFocusWanted = "expand";
+          renderCall(call.state());
+        } }),
+        ...recordingBadge ? [recordingBadge] : [],
+        spacer,
+        callControl({ key: "popout", icon: "popout", label: "Pop out", onClick: () => openCallPopout() }),
+        ...pipAvailable ? [callControl({ key: "pip", icon: "pip", label: "Small window", onClick: () => openCallWindow() })] : []
+      );
+    }
+    const group = (...items) => {
+      const g2 = document.createElement("div");
+      g2.className = "call-controls__group";
+      g2.append(...items.filter(Boolean));
+      return g2;
+    };
+    const canTranscribe = !/iPhone|iPad|Android/.test(navigator.userAgent);
+    const transcriptControl = canTranscribe && (ts.running || !state.transcribedBy.length) ? callControl({
+      key: "transcript",
+      icon: "transcript",
+      label: ts.running ? "Stop transcript" : ts.progress != null ? `Loading model ${ts.progress}%` : "Transcribe",
+      caption: ts.running ? "Stop transcript" : ts.progress != null ? `Loading ${ts.progress}%` : "Transcribe",
+      tone: ts.running ? "on" : "",
+      onClick: () => toggleTranscript()
+    }) : null;
+    const shareControl = state.canShareScreen ? callControl({
+      key: "share",
+      icon: "share",
+      label: state.screen ? "Stop sharing" : "Share screen",
+      caption: state.screen ? "Stop sharing" : "Share",
+      tone: state.screen ? "on" : "",
+      onClick: () => (state.screen ? call.stopScreen() : call.shareScreen()).catch(() => {
+      })
+    }) : null;
+    let chatControl = null;
+    if (callChatId()) {
+      const waits = callChatWaitsForYou();
+      const addressed = unreadMentionCount() > 0;
+      chatControl = callControl({
+        key: "chat",
+        icon: "chat",
+        label: callChatOpen ? "Hide chat" : `Chat${callChatUnread ? ` (${callChatUnread} new)` : ""}${addressed ? ", a message is addressed to you" : ""}${waits ? ", needs you" : ""}`,
+        caption: "Chat",
+        tone: [callChatOpen ? "on" : "", waits ? "attention" : ""].join(" "),
+        onClick: () => {
+          callChatOpen = !callChatOpen;
+          if (callChatOpen) callChatUnread = 0;
+          renderCall(call.state());
+        }
+      });
+      const iconBox = chatControl.querySelector(".call-control__icon");
+      if (callChatUnread && !callChatOpen) {
+        const count = document.createElement("span");
+        count.className = "call-control__badge";
+        count.textContent = callChatUnread > 99 ? "99+" : String(callChatUnread);
+        iconBox.appendChild(count);
+      }
+      if ((waits || addressed) && !callChatOpen) {
+        const caption = chatControl.querySelector(".call-control__label");
+        caption.textContent = waits ? "needs you" : "@ you";
+        caption.classList.add("call-control__label--flag");
+      }
+    }
+    const settingsFailed = state.canFilterNoise && state.noiseFailed && !state.noiseBusy || state.canBlur && state.blurFailed && !state.blurBusy;
+    const settingsControl = callControl({
+      key: "settings",
+      icon: "settings",
+      label: settingsFailed ? "Settings, a filter could not start" : "Settings",
+      caption: "Settings",
+      tone: [callSettingsOpen ? "on" : "", settingsFailed ? "warn" : ""].join(" "),
+      onClick: () => {
+        callSettingsOpen = !callSettingsOpen;
+        renderCall(call.state());
+      }
+    });
+    settingsControl.setAttribute("aria-expanded", String(callSettingsOpen));
+    settingsControl.setAttribute("aria-controls", "call-settings");
+    const controls = document.createElement("div");
+    controls.className = "call-controls";
+    controls.append(
+      group(micControl(), camControl(), shareControl, transcriptControl),
+      group(chatControl, settingsControl),
+      group(leaveControl())
+    );
     const status = document.createElement("p");
     status.className = "call-status";
     const others = state.transcribedBy.map(roomMemberName);
     status.textContent = [
       state.peers.length ? "" : "Waiting for the others to join\u2026",
       big ? "Tap the big picture to go back to all." : state.peers.length ? "Tap a picture to make it big." : "",
-      ts.running ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ""}).` : "",
-      others.length ? `Transcription running (${others.join(", ")}).` : ""
+      ts.running ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ""}). Say "Hey <name>" and a request to ask a colleague in #team.` : "",
+      ts.running && lastHeard ? `Heard: ${lastHeard.speaker}: ${lastHeard.text.length > 90 ? `${lastHeard.text.slice(0, 90)}\u2026` : lastHeard.text}` : "",
+      wakeListener.active() ? `${wakeListener.active().colleague.name} is listening to ${wakeListener.active().speaker}. Say "${wakeListener.active().colleague.name} Ende" to send, "${wakeListener.active().colleague.name} abbrechen" to drop it.` : "",
+      others.length ? `Transcription running (${others.join(", ")}).` : "",
+      callPopupBlocked ? "The browser blocked the new window. Allow pop-ups for this page and try again." : ""
     ].filter(Boolean).join(" ");
-    callOverlayEl.replaceChildren(stage, status, controls);
+    const layout = document.createElement("div");
+    layout.className = "call-layout";
+    const column = document.createElement("div");
+    column.className = "call-main";
+    column.append(topbar, stage, status, ...callSettingsOpen ? [callSettingsPanel(state)] : [], controls);
+    layout.append(column);
+    let panel = null;
+    let hadFocus = false;
+    let selection = [0, 0];
+    if (callChatOpen && callChatId()) {
+      panel = callChatPanel();
+      hadFocus = panel.ta.isConnected && panel.ta.getRootNode().activeElement === panel.ta;
+      selection = [panel.ta.selectionStart, panel.ta.selectionEnd];
+      layout.append(panel);
+    }
+    const settingsField = callSettingsOpen && callSettingsEl?.contains(callSettingsEl.getRootNode().activeElement) ? callSettingsEl.getRootNode().activeElement : null;
+    const root = inPop ? callPopRoot : callOverlayEl;
+    if (inPop) {
+      callPopRoot.replaceChildren(layout);
+      callOverlayEl.hidden = true;
+      callOverlayEl.replaceChildren();
+    } else {
+      callOverlayEl.replaceChildren(layout);
+    }
+    if (panel) {
+      if (panel.stick) panel.list.scrollTop = panel.list.scrollHeight;
+      if (hadFocus) {
+        panel.ta.focus();
+        panel.ta.setSelectionRange(selection[0], selection[1]);
+      }
+    }
+    if (settingsField?.isConnected) settingsField.focus();
+    else if (!hadFocus) restoreCallControlFocus(root, focusKey);
     resumeCallVideos(tiles);
   }
   var artifactViewerEl = document.createElement("div");
@@ -9811,6 +10974,7 @@ ${source}`;
   });
   async function openArtifact(id) {
     artifactViewerEl.hidden = false;
+    artifactViewerEl.dataset.artifactId = String(id);
     artifactViewerEl.innerHTML = '<div class="artifact-viewer__panel"><p>Loading\u2026</p></div>';
     let artifact = null;
     try {
@@ -10048,6 +11212,7 @@ ${source}`;
     artifactViewerEl.hidden = true;
     artifactViewerEl.innerHTML = "";
     delete artifactViewerEl.dataset.view;
+    delete artifactViewerEl.dataset.artifactId;
   }
   artifactViewerEl.addEventListener("click", (event) => {
     if (event.target === artifactViewerEl) closeArtifact();
@@ -10055,8 +11220,33 @@ ${source}`;
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !artifactViewerEl.hidden) closeArtifact();
   });
-  var transcriber = createTranscriber({ onChange: () => renderCall(call.state()) });
+  var lastHeard = null;
+  var wakeListener = createWakeListener({ colleagues: () => colleaguesList });
+  function askColleagueFromCall({ speaker, colleague, request }) {
+    if (socket.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify({
+      type: "channel_message",
+      channelId: "team-room",
+      text: `${speaker} (in the call): @${colleague.id} ${request}`,
+      attachments: [],
+      callContext: transcriber.recent(3 * 60 * 1e3)
+    }));
+  }
+  var transcriber = createTranscriber({
+    onChange: () => renderCall(call.state()),
+    onLine: (line) => {
+      lastHeard = line;
+      saveTranscriptBackup(transcriber.snapshot());
+      const event = wakeListener.feed(line);
+      if (event?.kind === "ask") askColleagueFromCall(event);
+      if (event) {
+        renderCall(call.state());
+        if (event.kind === "listening") setTimeout(() => renderCall(call.state()), 5 * 60 * 1e3 + 1e3);
+      }
+    }
+  });
   var transcriptChannelId = null;
+  var awaitingTranscriptEcho = null;
   async function toggleTranscript() {
     if (transcriber.state().running) {
       await finishTranscript();
@@ -10072,25 +11262,143 @@ ${source}`;
       return;
     }
     call.announceTranscribing(true);
+    callSounds.play("transcriptOn");
     renderCall(call.state());
   }
+  (function offerLostTranscript(tries = 0) {
+    const backup = loadTranscriptBackup();
+    if (!backup || transcriber.state().running) return;
+    if (socket.readyState !== WebSocket.OPEN) {
+      if (tries < 20) setTimeout(() => offerLostTranscript(tries + 1), 3e3);
+      return;
+    }
+    const { title, content } = transcriptArtifact(backup);
+    if (!backup.lines.length) {
+      clearTranscriptBackup();
+      return;
+    }
+    if (window.confirm(`The page closed during a call; its transcript was saved on this device.
+
+${title} (${backup.lines.length} lines)
+
+Post it to #team now? Cancel keeps it for the next time.`)) {
+      socket.send(JSON.stringify({ type: "room_artifact", kind: "transcript", title: `${title} (recovered)`, content }));
+      awaitingTranscriptEcho = `${title} (recovered)`;
+    }
+  })();
   async function finishTranscript() {
     call.announceTranscribing(false);
+    callSounds.play("transcriptOff");
     const result = await transcriber.stop();
     if (!result) return;
     const { title, content } = transcriptArtifact(result);
     socket.send(JSON.stringify({ type: "room_artifact", kind: "transcript", title, content }));
+    awaitingTranscriptEcho = title;
   }
+  var canBlurBackground = typeof WebAssembly === "object" && typeof Worker === "function" && typeof HTMLCanvasElement.prototype.captureStream === "function";
+  var backgroundBlurModule = null;
+  async function loadBackgroundBlur(track) {
+    backgroundBlurModule ||= import(new URL("./background-blur.js", document.baseURI).href);
+    try {
+      return (await backgroundBlurModule).startBlur(track, document.baseURI);
+    } catch (err) {
+      backgroundBlurModule = null;
+      throw err;
+    }
+  }
+  var callBlurPreference = {
+    get() {
+      try {
+        return localStorage.getItem("callBlur") === "1";
+      } catch {
+        return false;
+      }
+    },
+    set(on) {
+      try {
+        localStorage.setItem("callBlur", on ? "1" : "0");
+      } catch {
+      }
+    }
+  };
+  var canFilterNoise = typeof WebAssembly === "object" && typeof AudioWorkletNode === "function" && typeof AudioContext === "function";
+  var noiseFilterModule = null;
+  async function loadNoiseFilter(track) {
+    noiseFilterModule ||= import(new URL("./noise-suppression.js", document.baseURI).href);
+    try {
+      return (await noiseFilterModule).startNoiseSuppression(track, document.baseURI);
+    } catch (err) {
+      noiseFilterModule = null;
+      throw err;
+    }
+  }
+  var onPhone = /iPhone|iPad|Android/.test(navigator.userAgent);
+  var callNoisePreference = {
+    get() {
+      try {
+        const stored = localStorage.getItem("callNoise");
+        return stored === null ? !onPhone : stored !== "0";
+      } catch {
+        return !onPhone;
+      }
+    },
+    set(on) {
+      try {
+        localStorage.setItem("callNoise", on ? "1" : "0");
+      } catch {
+      }
+    }
+  };
+  var callSoundsPreference = {
+    get() {
+      try {
+        return localStorage.getItem("callSounds") !== "0";
+      } catch {
+        return true;
+      }
+    },
+    set(on) {
+      try {
+        localStorage.setItem("callSounds", on ? "1" : "0");
+      } catch {
+      }
+    }
+  };
+  var callSounds = createCallSounds({ enabled: () => callSoundsPreference.get() });
+  var CALL_SOUND_FOR = { joined: "start", left: "end", "peer-joined": "peerJoin", "peer-left": "peerLeave" };
+  var callQualityPreference = {
+    get() {
+      try {
+        return cleanQuality(JSON.parse(localStorage.getItem("callQuality")), onPhone);
+      } catch {
+        return cleanQuality(null, onPhone);
+      }
+    },
+    set(quality) {
+      try {
+        localStorage.setItem("callQuality", JSON.stringify(quality));
+      } catch {
+      }
+    }
+  };
   var call = createCallController({
+    quality: callQualityPreference.get(),
     sendSignal: (to, data) => {
       if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "call_signal", to, data }));
     },
     fetchIce: () => fetch("api/ice").then((r3) => r3.json()),
-    onChange: renderCall
+    onChange: renderCall,
+    onEvent: (name, detail) => {
+      const sound = name === "mic" ? detail.on ? "unmute" : "mute" : name === "transcribing" ? detail.on ? "transcriptOn" : "transcriptOff" : CALL_SOUND_FOR[name];
+      if (sound) callSounds.play(sound);
+    },
+    loadBlur: canBlurBackground ? loadBackgroundBlur : void 0,
+    loadNoise: canFilterNoise ? loadNoiseFilter : void 0
   });
   window.addEventListener("pagehide", () => call.leave());
   document.addEventListener("visibilitychange", () => {
     if (/iPhone|iPad|Android/.test(navigator.userAgent)) call.setAway(document.visibilityState !== "visible");
+    if (document.visibilityState === "visible") call.refreshMicrophone();
     if (socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({ type: "visibility", visible: document.visibilityState === "visible" }));
     }
@@ -10116,6 +11424,7 @@ ${source}`;
     if (isChannel) {
       channelPendingPermission.delete(key);
       renderChannelMessages();
+      if (call.state().joined) renderCall(call.state());
     } else {
       pendingPermission.delete(key);
       renderMessages();
@@ -10129,8 +11438,10 @@ ${source}`;
     const setConfirming = (on) => {
       if (on) confirmingAllowAll.add(permission.requestId);
       else confirmingAllowAll.delete(permission.requestId);
-      if (isChannel) renderChannelMessages();
-      else renderMessages();
+      if (isChannel) {
+        renderChannelMessages();
+        refreshCallChat();
+      } else renderMessages();
     };
     const name = colleaguesById.get(key.split("::")[0])?.name || "She";
     const where = isChannel ? "this channel" : "this chat";
@@ -10401,11 +11712,11 @@ ${source}`;
     ].filter(Boolean);
     const stateName = preview.state === "closed" && preview.kind === "issue" && preview.reason === "not_planned" ? "Not planned" : GH_STATE_LABEL[preview.state] || preview.state;
     const tone = preview.state === "open" ? "open" : preview.state === "merged" ? "merged" : preview.state === "draft" || preview.reason === "not_planned" ? "muted" : preview.kind === "issue" ? "merged" : "closed";
-    const isOpen = preview.state === "open" || preview.state === "draft";
+    const isOpen2 = preview.state === "open" || preview.state === "draft";
     const toggleState = async () => {
       setBusy(true);
       setError(null);
-      const result = await githubAction(gref, { action: "state", state: isOpen ? "closed" : "open", reason: isOpen ? "completed" : null });
+      const result = await githubAction(gref, { action: "state", state: isOpen2 ? "closed" : "open", reason: isOpen2 ? "completed" : null });
       setBusy(false);
       if (result.error) setError(result.error);
       else githubPreviewChanged(gref, result.preview);
@@ -10428,7 +11739,7 @@ ${source}`;
       </span>
     </a>
     <div class="gh-card__actions">
-      ${preview.state !== "merged" ? m2`<button type="button" class="gh-card__action" disabled=${busy} onClick=${toggleState}>${busy ? "\u2026" : isOpen ? "Close" : "Reopen"}</button>` : null}
+      ${preview.state !== "merged" ? m2`<button type="button" class="gh-card__action" disabled=${busy} onClick=${toggleState}>${busy ? "\u2026" : isOpen2 ? "Close" : "Reopen"}</button>` : null}
       ${menuButton("labels", "Labels")}
       ${menuButton("assignees", "Assign")}
       ${menuButton("boards", "Board")}
@@ -10437,7 +11748,7 @@ ${source}`;
     ${menu ? m2`<${GithubCardMenu} key=${menu} gref=${gref} preview=${preview} menu=${menu} onDone=${() => setMenu(null)} />` : null}
   </div>`;
   }
-  function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, onToggleTrailEntry, onWithdraw, variant = null, onReply = null, onReact = null, accent = null, onEmoji = null, roomYouId = null }) {
+  function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, onToggleTrailEntry, onWithdraw, variant = null, onReply = null, onReact = null, accent = null, onEmoji = null, roomYouId = null, receipt = null, onDelete = null }) {
     const isToolUse = item.toolInput !== void 0;
     const time = formatMessageTime(item.createdAt);
     const reactions = item.reactions || [];
@@ -10448,7 +11759,7 @@ ${source}`;
     return m2`
     <${S}>
       ${item.trail?.length ? m2`<${TrailBox} trail=${item.trail} onToggleEntry=${onToggleTrailEntry} />` : null}
-      <div class="message message--${role}${variant ? ` message--${variant}` : ""}${item.pending ? " message--pending" : ""}${onEmoji ? " message--room" : ""}${pickerKey ? " message--pickable" : ""}" style=${accent ? `--person: ${accent}` : null} data-room-id=${onEmoji ? item.roomId : null} data-picker-key=${pickerKey}>
+      <div class="message message--${role}${variant ? ` message--${variant}` : ""}${item.pending ? " message--pending" : ""}${onEmoji ? " message--room" : ""}${pickerKey ? " message--pickable" : ""}" style=${accent ? `--person: ${accent}` : null} data-room-id=${onEmoji ? item.roomId : null} data-read-id=${item.roomId ?? null} data-picker-key=${pickerKey}>
         ${avatarColleague ? m2`<${Avatar} colleague=${avatarColleague} />` : null}
         ${isToolUse ? m2`
               <span class="tool-use-line" onClick=${onToggle}>${toolText}</span>
@@ -10506,9 +11817,11 @@ ${source}`;
       e3.stopPropagation();
       toggleReactionPicker(pickerKey);
     }}>React</button>` : null}
+                  ${onDelete ? m2`<button type="button" class="copy-button" aria-label="Delete this document for everybody" onClick=${onDelete}>Delete</button>` : null}
                   ${item.text && !item.artifact ? m2`<button type="button" class="copy-button" aria-label="Copy message as Markdown" onClick=${(event) => copyWithFeedback(item.text, event.currentTarget)}>Copy</button>` : null}
                   ${item.pending ? m2`<time class="message__time">${item.kind === "queue" ? "Queued, answered after this turn" : "Waiting, not read yet"}</time>
                         ${item.canCancel && item.clientId ? m2`<button type="button" class="withdraw-button" disabled=${Boolean(item.withdrawing)} aria-label="Withdraw this message, it has not been read yet" onClick=${onWithdraw}>Withdraw</button>` : null}` : time ? m2`<time class="message__time">${time}</time>` : null}
+                  ${receipt ? m2`<span class="message__receipt">${receipt}</span>` : null}
                 </span>
               </span>
             `}
@@ -10756,7 +12069,9 @@ ${source}`;
       onReply=${!isSystem && !item.artifact ? () => replyToChannelItem(item) : null}
       onReact=${isRoom && isAgentItem(item) && colleaguesById.has(item.senderId) ? (key) => sendReaction(key, item.senderId, sender?.name || "", item.text, item.roomId) : null}
       roomYouId=${isRoom ? channelsById.get(activeChannelId)?.room?.you?.id || null : null}
+      receipt=${isRoom ? receiptLine(item) : null}
       onEmoji=${isRoom && item.roomId != null && !item.pending ? (emoji) => toggleRoomReaction(item.roomId, emoji) : null}
+      onDelete=${isRoom && item.artifact && item.roomId != null ? () => deleteRoomArtifact(item) : null}
     />`;
     };
     R(
@@ -10782,6 +12097,7 @@ ${source}`;
           <//>
         `
       )}
+      ${isRoom && othersTypingNames().length ? m2`<div class="typing-indicator" role="status">${typingLine(othersTypingNames())}</div>` : null}
       ${permissionEntries.map(
         (permission) => m2`<${PermissionCard}
           key=${channelKey(permission.colleagueId, permission.channelId)}
@@ -10801,6 +12117,10 @@ ${source}`;
     followThinkingTail();
     if (stickToBottom) scrollMessagesToBottom();
     else updateScrollToBottomButton();
+    if (isRoom) {
+      scheduleRoomRead();
+      updateUnreadMentionBar();
+    } else unreadMentionBarEl.hidden = true;
   }
   async function selectChannel(channel) {
     saveDraft();
@@ -11212,7 +12532,14 @@ ${source}`;
       const typingNames = [...channelTyping.entries()].filter(([, chId]) => chId === channel.id).map(([cId]) => colleaguesById.get(cId)?.name || cId);
       text2.innerHTML = `<span class="colleague__name">#${channel.name}</span>` + (typingNames.length ? `<span class="colleague__role colleague__role--typing">${typingNames.join(", ")} typing\u2026</span>` : `<span class="colleague__role">${memberNames}</span>`);
       button.appendChild(text2);
-      appendUnreadBadge(button, UNREAD_CHANNEL_PREFIX + channel.id);
+      const addressed = channel.room?.unreadMentions || 0;
+      if (addressed) {
+        const badge = document.createElement("span");
+        badge.className = "unread-badge unread-badge--mention";
+        badge.textContent = `@${addressed}`;
+        badge.title = addressed === 1 ? "Addressed to you, not read yet" : `${addressed} addressed to you, not read yet`;
+        button.appendChild(badge);
+      } else appendUnreadBadge(button, UNREAD_CHANNEL_PREFIX + channel.id);
       appendDraftBadge(button, channelConvKey(channel.id));
       button.addEventListener("click", () => selectChannel(channel));
       sidebarEl.appendChild(button);
@@ -11810,6 +13137,7 @@ ${words}`;
     input.style.height = Math.min(input.scrollHeight, COMPOSER_MAX_HEIGHT) + "px";
   }
   input.addEventListener("input", () => {
+    if (channelsById.get(activeChannelId)?.room) announceTyping();
     autoResizeComposer();
     if (currentSlashToken()) {
       refreshSlashList();
@@ -11933,6 +13261,11 @@ ${words}`;
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeReactionPicker();
   });
+  function deleteRoomArtifact(item) {
+    if (!item.artifact || socket.readyState !== WebSocket.OPEN) return;
+    if (!window.confirm(`Delete \u201C${item.artifact.title}\u201D from the room for everybody? This cannot be undone.`)) return;
+    socket.send(JSON.stringify({ type: "room_artifact_delete", id: item.artifact.id }));
+  }
   function jumpToRoomMessage(roomId) {
     const el = messagesEl.querySelector(`.message[data-room-id="${Number(roomId)}"]`);
     if (!el) return;

@@ -30,3 +30,17 @@ test('the transcript artifact has a title for the card and the text grouped by s
   assert.match(content, /Speakers: Ana, Ben/);
   assert.match(content, /\*\*Ana\*\* \(.+\)\nHallo\.\n\n\*\*Ben\*\* \(.+\)\nGut\./);
 });
+
+test('a transcript backup is kept in storage and read back, a broken one is ignored', async () => {
+  const { saveTranscriptBackup, loadTranscriptBackup, clearTranscriptBackup } = await import('../chat/src/transcribe.js');
+  const data = new Map();
+  const storage = { getItem: (k) => data.get(k) ?? null, setItem: (k, v) => data.set(k, v), removeItem: (k) => data.delete(k) };
+  assert.equal(loadTranscriptBackup(storage), null);
+  const snap = { startedAt: 1, endedAt: 2, model: 'm', lines: [{ at: 1, speaker: 'Ana', text: 'Hallo' }] };
+  saveTranscriptBackup(snap, storage);
+  assert.deepEqual(loadTranscriptBackup(storage), snap);
+  clearTranscriptBackup(storage);
+  assert.equal(loadTranscriptBackup(storage), null);
+  data.set('callTranscriptBackup', '{broken');
+  assert.equal(loadTranscriptBackup(storage), null);
+});

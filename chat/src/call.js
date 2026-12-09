@@ -18,7 +18,16 @@
 // second channel (no new negotiation needed), so the others see the
 // camera and the screen at the same time.
 
-export function createCallController({ sendSignal, fetchIce, onChange }) {
+import { AUDIO_PRESETS, VIDEO_PRESETS, cameraConstraints, cleanQuality, limitSender } from './call-quality.js';
+
+// The background blur is optional: `loadBlur(track)` gives back
+// { track, stop } with a blurred version of the camera track (see
+// background-blur.js). Without it the call has no blur.
+// The noise filter is optional too: `loadNoise(track)` gives back
+// { track, stop } with a quieter version of the microphone track (see
+// noise-suppression.js).
+export function createCallController({ sendSignal, fetchIce, onChange, onEvent, loadBlur, loadNoise, quality: initialQuality }) {
+  let quality = cleanQuality(initialQuality);
   const tab = Math.random().toString(36).slice(2, 10);
   let me = null; // room member id of this person
   let local = null; // MediaStream
@@ -28,6 +37,19 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
   let joined = false;
   let micOn = true;
   let camOn = true;
+  let rawCam = null; // the camera's own track, while a blurred one is sent instead
+  let blur = null; // { track, stop } of the running blur
+  let blurOn = false;
+  let blurBusy = false;
+  let blurFailed = false;
+  let rawMic = null; // the microphone's own track, while a filtered one is sent instead
+  let noise = null; // { track, stop } of the running noise filter
+  let noiseOn = false;
+  let noiseBusy = false;
+  let noiseFailed = false;
+  let micBusy = false;
+  const attempts = new Map(); // peer key -> how often its connection was set up again
+  const waitingFor = new Map(); // peer key -> timer of a tab that waits for the other side's offer
   let screen = null; // MediaStream of a shared screen, while sharing
   const sharingPeers = new Set(); // keys of peers sharing their screen
   const transcribing = new Map(); // key -> member of tabs writing a transcript
@@ -36,6 +58,10 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
   const key = (member, t) => `${member}:${t}`;
   const myKey = () => key(me, tab);
   const changed = () => onChange?.(state());
+  // Things that happen in the call, told as they happen (for sounds): 'joined',
+  // 'left' (this tab), 'peer-joined', 'peer-left', 'mic' { on },
+  // 'transcribing' { on } (somebody else's).
+  const happened = (name, detail = {}) => onEvent?.(name, detail);
 
   function state() {
     for (const [k, o] of others) if (Date.now() - o.seen > 90000) others.delete(k);
@@ -45,6 +71,15 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
       transcribedBy: [...new Set(transcribing.values())],
       micOn,
       camOn,
+      quality,
+      canBlur: Boolean(loadBlur),
+      blurOn,
+      blurBusy,
+      blurFailed,
+      canFilterNoise: Boolean(loadNoise),
+      noiseOn,
+      noiseBusy,
+      noiseFailed,
       local,
       screen,
       canShareScreen: Boolean(navigator.mediaDevices?.getDisplayMedia),
@@ -69,11 +104,12 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
     const k = key(member, peerTab);
     if (peers.has(k)) return peers.get(k);
     const pc = new RTCPeerConnection({ iceServers });
-    const peer = { member, tab: peerTab, pc, stream: null, screenStream: null, camSender: null, screenTx: null };
+    const peer = { member, tab: peerTab, pc, stream: null, screenStream: null, camSender: null, micSender: null, screenTx: null };
     peers.set(k, peer);
     for (const track of local.getTracks()) {
       const sender = pc.addTrack(track, local);
       if (track.kind === 'video') peer.camSender = sender;
+      else peer.micSender = sender;
     }
     if (screen) send(member, { kind: 'sharing', on: true, toTab: peerTab });
     pc.onicecandidate = (event) => {
@@ -93,17 +129,68 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
       event.track.onunmute = changed;
       changed();
     };
+    // A connection that is not up after a while, or that failed, is set up
+    // again (a few times) instead of staying missing for the rest of the call.
+    peer.timer = setTimeout(() => { if (peers.get(k) === peer && pc.connectionState !== 'connected') retry(k, peer); }, 10000);
     pc.onconnectionstatechange = () => {
-      if (['failed', 'closed'].includes(pc.connectionState)) dropPeer(k);
-      else changed();
+      if (pc.connectionState === 'connected') {
+        clearTimeout(peer.timer);
+        attempts.delete(k);
+        limitPeer(peer);
+        changed();
+      } else if (['failed', 'closed'].includes(pc.connectionState)) {
+        if (peers.get(k) === peer) retry(k, peer);
+      } else changed();
     };
     changed();
     return peer;
   }
 
+  // The chosen quality as limits on what one connection sends.
+  function limitPeer(peer) {
+    const v = VIDEO_PRESETS[quality.video];
+    const a = AUDIO_PRESETS[quality.audio];
+    limitSender(peer.camSender, { maxBitrate: v.maxBitrate, maxFramerate: v.frameRate });
+    limitSender(peer.micSender, { maxBitrate: a.maxBitrate });
+  }
+
+  // Sets up the connection to a tab in the call again, up to three times.
+  function retry(k, peer) {
+    const { member, tab: peerTab } = peer;
+    dropPeer(k);
+    const n = (attempts.get(k) || 0) + 1;
+    attempts.set(k, n);
+    if (n > 3 || !joined || !others.has(k)) return;
+    console.warn(`call: connection to ${k} did not come up, trying again (${n}/3)`);
+    // Whoever has the greater key offers; the other side asks for it.
+    if (myKey() > k) meet(member, peerTab);
+    else send(member, { kind: 'redo', toTab: peerTab });
+  }
+
+  // A tab that is in the call but has the smaller key waits for its offer. If
+  // none comes (a signal got lost on the way, or the other side still holds
+  // an old connection), it asks for one, up to three times. Without this the
+  // waiting side had nothing to retry: its timer only exists once a
+  // connection object does.
+  function waitForOffer(member, peerTab) {
+    const k = key(member, peerTab);
+    clearTimeout(waitingFor.get(k));
+    waitingFor.set(k, setTimeout(() => {
+      waitingFor.delete(k);
+      if (!joined || !others.has(k) || peers.has(k)) return; // an existing connection retries by itself
+      const n = (attempts.get(k) || 0) + 1;
+      attempts.set(k, n);
+      if (n > 3) return;
+      console.warn(`call: no offer from ${k}, asking for one (${n}/3)`);
+      send(member, { kind: 'redo', toTab: peerTab });
+      waitForOffer(member, peerTab);
+    }, 8000));
+  }
+
   function dropPeer(k) {
     const peer = peers.get(k);
     if (!peer) return;
+    clearTimeout(peer.timer);
     peers.delete(k);
     sharingPeers.delete(k);
     transcribing.delete(k);
@@ -129,8 +216,13 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
 
   // A tab that is in the call too: whoever has the greater key offers.
   function meet(member, peerTab) {
-    if (!joined || peers.has(key(member, peerTab))) return;
+    if (!joined) return;
+    // A connection that already broke does not count as one.
+    const old = peers.get(key(member, peerTab));
+    if (old && ['failed', 'closed', 'disconnected'].includes(old.pc.connectionState)) dropPeer(key(member, peerTab));
+    if (peers.has(key(member, peerTab))) return;
     if (myKey() > key(member, peerTab)) offerTo(member, peerTab).catch(() => dropPeer(key(member, peerTab)));
+    else waitForOffer(member, peerTab);
   }
 
   async function handle(from, data) {
@@ -142,6 +234,8 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
         if (joined) send(from, { kind: 'here', toTab: data.tab });
         return;
       case 'join':
+        // A tab that was not known in the call yet, while we are in it.
+        if (joined && !others.has(k) && !peers.has(k)) happened('peer-joined', { member: from });
         others.set(k, { member: from, seen: Date.now() });
         if (joined) {
           send(from, { kind: 'here', toTab: data.tab });
@@ -154,12 +248,22 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
         meet(from, data.tab);
         changed();
         return;
+      case 'redo':
+        // Asking for a new connection also tells us the tab is in the call,
+        // even when its "join" never got here.
+        if (joined) {
+          others.set(k, { member: from, seen: Date.now() });
+          dropPeer(k);
+          meet(from, data.tab);
+        }
+        return;
       case 'away':
         if (data.on) away.add(k);
         else away.delete(k);
         changed();
         return;
       case 'transcribing':
+        if (joined && Boolean(data.on) !== transcribing.has(k)) happened('transcribing', { on: Boolean(data.on), member: from });
         if (data.on) transcribing.set(k, from);
         else transcribing.delete(k);
         changed();
@@ -170,12 +274,21 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
         changed();
         return;
       case 'leave':
+        if (joined && (others.has(k) || peers.has(k))) happened('peer-left', { member: from });
         others.delete(k);
+        clearTimeout(waitingFor.get(k));
+        waitingFor.delete(k);
         dropPeer(k);
         changed();
         return;
       case 'offer': {
         if (!joined) return;
+        // An offer for a tab we already hold a connection to means the other
+        // side set it up again (after a reload, or asked to): the old one is
+        // replaced, not built upon.
+        dropPeer(k);
+        clearTimeout(waitingFor.get(k));
+        waitingFor.delete(k);
         const peer = peerFor(from, data.tab);
         await peer.pc.setRemoteDescription(data.sdp);
         // The offer's second video channel, if the other side has one
@@ -211,12 +324,41 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
     }));
   }
 
+  // Puts another video track on the camera's place: in the own picture and
+  // on every connection, without a new negotiation.
+  async function swapCamera(track) {
+    track.enabled = camOn;
+    for (const old of local.getVideoTracks()) local.removeTrack(old);
+    local.addTrack(track);
+    await Promise.all([...peers.values()].map((peer) => {
+      // An older peer without the second channel shows the screen on the camera's place.
+      if (!peer.screenTx && screen) return null;
+      return peer.camSender?.replaceTrack(track).catch(() => {});
+    }));
+  }
+
+  // Puts another audio track on the microphone's place, own stream and every connection.
+  async function swapMicrophone(track) {
+    track.enabled = micOn;
+    for (const old of local.getAudioTracks()) local.removeTrack(old);
+    local.addTrack(track);
+    await Promise.all([...peers.values()].map((peer) => peer.micSender?.replaceTrack(track).catch(() => {})));
+  }
+
   return {
     tab,
     state,
     // Called with every 'call_signal' the chat's WebSocket delivers.
     onSignal(from, data) {
-      handle(from, data).catch(() => {});
+      handle(from, data).catch((err) => console.warn(`call: signal ${data?.kind} from ${from} failed:`, err));
+    },
+    // Changes the quality during the call (or before it): the camera is asked
+    // for the new size, every connection gets the new limits.
+    async setQuality(next) {
+      quality = cleanQuality({ ...quality, ...next });
+      if (joined && rawCam?.applyConstraints) await rawCam.applyConstraints(cameraConstraints(quality)).catch(() => {});
+      for (const peer of peers.values()) limitPeer(peer);
+      changed();
     },
     // Asks whether a call is running (when the team room is opened).
     probe() {
@@ -227,12 +369,21 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
       const ice = await fetchIce();
       me = ice.you?.id || 'me';
       iceServers = ice.iceServers || [];
-      local = await navigator.mediaDevices.getUserMedia({ audio: true, video: { facingMode: 'user' } });
+      local = await navigator.mediaDevices.getUserMedia({ audio: true, video: { facingMode: 'user', ...cameraConstraints(quality) } });
+      rawCam = local.getVideoTracks()[0] || null;
+      rawMic = local.getAudioTracks()[0] || null;
+      noiseOn = false;
+      noiseBusy = false;
+      noiseFailed = false;
       joined = true;
       micOn = true;
       camOn = true;
+      blurOn = false;
+      blurBusy = false;
+      blurFailed = false;
       send('*', { kind: 'join' });
       changed();
+      happened('joined');
     },
     // Sends the screen to everyone in the call on the second video channel;
     // the camera keeps running.
@@ -268,21 +419,124 @@ export function createCallController({ sendSignal, fetchIce, onChange }) {
         screen = null;
       }
       send('*', { kind: 'leave' });
+      for (const timer of waitingFor.values()) clearTimeout(timer);
+      waitingFor.clear();
       for (const k of [...peers.keys()]) dropPeer(k);
       for (const track of local?.getTracks() || []) track.stop();
+      rawCam?.stop();
+      rawMic?.stop();
+      blur?.stop();
+      noise?.stop();
+      rawMic = null;
+      noise = null;
+      noiseOn = false;
+      noiseBusy = false;
+      rawCam = null;
+      blur = null;
+      blurOn = false;
+      blurBusy = false;
       local = null;
       joined = false;
       changed();
+      happened('left');
+    },
+    // A phone stops the microphone while the app is in the background and does
+    // not always start it again: get a new one and put it on every connection.
+    async refreshMicrophone() {
+      if (!joined || !rawMic || micBusy || !navigator.mediaDevices) return;
+      if (rawMic.readyState === 'live' && !rawMic.muted) return;
+      micBusy = true;
+      try {
+        const fresh = (await navigator.mediaDevices.getUserMedia({ audio: true })).getAudioTracks()[0];
+        if (!joined) { fresh.stop(); return; }
+        const old = rawMic;
+        const oldNoise = noise;
+        rawMic = fresh;
+        fresh.enabled = micOn;
+        if (noiseOn && loadNoise) {
+          noise = await loadNoise(fresh);
+          await swapMicrophone(noise.track);
+        } else {
+          await swapMicrophone(fresh);
+        }
+        oldNoise?.stop();
+        old.stop();
+      } catch (err) {
+        console.warn('call: could not get the microphone back:', err);
+      } finally {
+        micBusy = false;
+        changed();
+      }
     },
     toggleMic() {
       micOn = !micOn;
+      if (micOn) this.refreshMicrophone();
       for (const track of local?.getAudioTracks() || []) track.enabled = micOn;
+      if (rawMic) rawMic.enabled = micOn;
       changed();
+      happened('mic', { on: micOn });
     },
     toggleCam() {
       camOn = !camOn;
       for (const track of local?.getVideoTracks() || []) track.enabled = camOn;
+      if (rawCam) rawCam.enabled = camOn;
       changed();
+    },
+    // Sends the voice through a noise filter instead of the plain microphone (or back).
+    async setNoiseFilter(on) {
+      if (!loadNoise || !joined || !rawMic || on === noiseOn || noiseBusy) return;
+      noiseBusy = true;
+      noiseFailed = false;
+      changed();
+      try {
+        if (on) {
+          const handle = await loadNoise(rawMic);
+          if (!joined) {
+            handle.stop();
+            return;
+          }
+          noise = handle;
+          await swapMicrophone(handle.track);
+        } else {
+          await swapMicrophone(rawMic);
+          noise?.stop();
+          noise = null;
+        }
+        noiseOn = on;
+      } catch {
+        noiseFailed = true;
+      } finally {
+        noiseBusy = false;
+        changed();
+      }
+    },
+    // Sends a blurred picture of the camera instead of the plain one (or back).
+    async setBlur(on) {
+      if (!loadBlur || !joined || !rawCam || on === blurOn || blurBusy) return;
+      blurBusy = true;
+      blurFailed = false;
+      changed();
+      try {
+        if (on) {
+          const handle = await loadBlur(rawCam);
+          if (!joined) {
+            handle.stop();
+            return;
+          }
+          blur = handle;
+          await swapCamera(handle.track);
+        } else {
+          await swapCamera(rawCam);
+          blur?.stop();
+          blur = null;
+        }
+        blurOn = on;
+      } catch {
+        blurFailed = true;
+      } finally {
+        blurBusy = false;
+        changed();
+      }
     },
   };
 }
