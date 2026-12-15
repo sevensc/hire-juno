@@ -4496,9 +4496,10 @@ const callIcon = (name) => `<svg class="icon" viewBox="0 0 24 24" fill="none" st
 // (Mute/Unmute), so the redraw can give the focus back to the same control.
 // Tones: "muted" = something of yours is switched off, "on" = a feature or
 // panel is active, "leave" = ends the call, "attention" = waits for you.
-function callControl({ key, icon, label, caption = label, onClick, tone = '', iconOnly = false }) {
+function callControl({ key, icon, label, caption = label, onClick, tone = '', iconOnly = false, disabled = false }) {
   const b = document.createElement('button');
   b.type = 'button';
+  if (disabled) { b.disabled = true; b.setAttribute('aria-busy', 'true'); }
   b.className = ['call-control', ...tone.split(' ').filter(Boolean).map((t) => `call-control--${t}`)].join(' ');
   b.dataset.callControl = key;
   b.setAttribute('aria-label', label);
@@ -4920,7 +4921,7 @@ function renderCall(state) {
     recordingBadge = document.createElement('span');
     recordingBadge.className = 'call-topbar__badge';
     recordingBadge.setAttribute('role', 'status');
-    recordingBadge.textContent = `Transcript ${writingPaused ? 'paused' : 'running'} (${writing})`;
+    recordingBadge.textContent = `Transcript ${transcriber.state().finishing ? 'finishing' : writingPaused ? 'paused' : 'running'} (${writing})`;
   }
   if (inPop) {
     topbar.append(callControl({ key: 'back', icon: 'back', label: 'Back to the page', caption: 'Back to page', onClick: () => callPopWindow?.close() }), ...(recordingBadge ? [recordingBadge] : []));
@@ -4951,14 +4952,15 @@ function renderCall(state) {
     ? callControl({
       key: 'transcript',
       icon: 'transcript',
-      label: ts.running ? 'Stop transcript' : ts.progress != null ? `Loading model ${ts.progress}%` : 'Transcribe',
-      caption: ts.running ? 'Stop transcript' : ts.progress != null ? `Loading ${ts.progress}%` : 'Transcribe',
-      tone: ts.running ? 'on' : '',
+      label: ts.finishing ? 'Finishing the transcript' : ts.running ? 'Stop transcript' : ts.progress != null ? `Loading model ${ts.progress}%` : 'Transcribe',
+      caption: ts.finishing ? 'Finishing…' : ts.running ? 'Stop transcript' : ts.progress != null ? `Loading ${ts.progress}%` : 'Transcribe',
+      tone: ts.finishing ? 'on busy' : ts.running ? 'on' : '',
+      disabled: ts.finishing,
       onClick: () => toggleTranscript(),
     })
     : null;
   // Pause keeps the transcript and stops listening until it is resumed.
-  const pauseControl = canTranscribe && ts.running
+  const pauseControl = canTranscribe && ts.running && !ts.finishing
     ? callControl({
       key: 'transcript-pause',
       icon: ts.paused ? 'resume' : 'pause',
@@ -5037,9 +5039,10 @@ function renderCall(state) {
   status.textContent = [
     state.peers.length ? '' : 'Waiting for the others to join…',
     big ? 'Tap the big picture to go back to all.' : state.peers.length ? 'Tap a picture to make it big.' : '',
-    ts.running && ts.paused ? `Transcription paused on this device (${ts.lines} lines so far). Nothing is written down until you resume it.` : '',
-    ts.running && !ts.paused ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ''}). Say "Hey <name>" and a request to ask a colleague in #team.` : '',
-    ts.running && !ts.paused && lastHeard ? `Heard: ${lastHeard.speaker}: ${lastHeard.text.length > 90 ? `${lastHeard.text.slice(0, 90)}…` : lastHeard.text}` : '',
+    ts.finishing ? `Finishing the transcript: writing down what was said last${ts.queued ? ` (${ts.queued} ${ts.queued === 1 ? 'piece' : 'pieces'} left)` : ''}. It is posted to #team when done.` : '',
+    ts.running && !ts.finishing && ts.paused ? `Transcription paused on this device (${ts.lines} lines so far). Nothing is written down until you resume it.` : '',
+    ts.running && !ts.finishing && !ts.paused ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ''}). Say "Hey <name>" and a request to ask a colleague in #team.` : '',
+    ts.running && !ts.finishing && !ts.paused && lastHeard ? `Heard: ${lastHeard.speaker}: ${lastHeard.text.length > 90 ? `${lastHeard.text.slice(0, 90)}…` : lastHeard.text}` : '',
     wakeListener.active() ? `${wakeListener.active().colleague.name} is listening to ${wakeListener.active().speaker}. Say "${wakeListener.active().colleague.name} Ende" to send, "${wakeListener.active().colleague.name} abbrechen" to drop it.` : '',
     others.length ? `Transcription ${state.transcriptPaused ? 'paused' : 'running'} (${others.join(', ')}).` : '',
     callPopupBlocked ? 'The browser blocked the new window. Allow pop-ups for this page and try again.' : '',
@@ -5511,6 +5514,7 @@ let transcriptChannelId = null;
 let awaitingTranscriptEcho = null;
 
 async function toggleTranscript() {
+  if (transcriber.state().finishing) return;
   if (transcriber.state().running) {
     await finishTranscript();
     return;
@@ -5549,7 +5553,7 @@ async function toggleTranscript() {
 // Stops listening for a while without ending the transcript, or goes on.
 function togglePauseTranscript() {
   const ts = transcriber.state();
-  if (!ts.running) return;
+  if (!ts.running || ts.finishing) return;
   if (ts.paused) transcriber.resume();
   else transcriber.pause();
   const paused = transcriber.state().paused;

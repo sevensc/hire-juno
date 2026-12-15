@@ -3044,6 +3044,14 @@ button.session-list__row:active { background: var(--bg-message); }
 }
 .call-control__icon .icon { width: 1.35rem; height: 1.35rem; }
 .call-control__label { white-space: nowrap; }
+/* Busy: the control is not ready for another tap (a transcript being
+   finished); a slow pulse says it is working, the caption says what. */
+.call-control:disabled { cursor: progress; }
+.call-control--busy .call-control__icon { opacity: 0.8; }
+@media (prefers-reduced-motion: no-preference) {
+  .call-control--busy .call-control__icon { animation: call-busy 1.4s ease-in-out infinite; }
+}
+@keyframes call-busy { 50% { opacity: 0.45; } }
 .call-control--muted .call-control__icon { background: var(--call-muted-bg); color: var(--call-muted-fg); }
 .call-control--on .call-control__icon { background: var(--call-on); }
 .call-control--leave .call-control__icon { background: var(--call-leave); }

@@ -6757,7 +6757,7 @@
     let lastMs = null;
     const changed = () => onChange?.(state());
     function state() {
-      return { running: Boolean(startedAt), paused, device, model: modelName, progress, lines: lines.length, queued: queue.length + (busy ? 1 : 0), lastMs, ready: Boolean(device) };
+      return { running: Boolean(startedAt), paused, finishing: stopping, device, model: modelName, progress, lines: lines.length, queued: queue.length + (busy ? 1 : 0), lastMs, ready: Boolean(device) };
     }
     function loadWorker() {
       if (ready) return ready;
@@ -6910,6 +6910,7 @@
         if (!startedAt || stopping) return null;
         stopping = true;
         for (const k3 of [...sources.keys()]) detach(k3);
+        changed();
         for (let i3 = 0; i3 < 600 && (queue.length || busy); i3++) await new Promise((r3) => setTimeout(r3, 200));
         const result = { startedAt, endedAt: Date.now(), model: modelName, lines: [...lines].sort((a3, b2) => a3.at - b2.at) };
         startedAt = null;
@@ -10379,9 +10380,13 @@
     close: '<line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/>'
   };
   var callIcon = (name) => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${CALL_ICON_PATHS[name]}</svg>`;
-  function callControl({ key, icon, label, caption = label, onClick, tone = "", iconOnly = false }) {
+  function callControl({ key, icon, label, caption = label, onClick, tone = "", iconOnly = false, disabled = false }) {
     const b2 = document.createElement("button");
     b2.type = "button";
+    if (disabled) {
+      b2.disabled = true;
+      b2.setAttribute("aria-busy", "true");
+    }
     b2.className = ["call-control", ...tone.split(" ").filter(Boolean).map((t4) => `call-control--${t4}`)].join(" ");
     b2.dataset.callControl = key;
     b2.setAttribute("aria-label", label);
@@ -10772,7 +10777,7 @@
       recordingBadge = document.createElement("span");
       recordingBadge.className = "call-topbar__badge";
       recordingBadge.setAttribute("role", "status");
-      recordingBadge.textContent = `Transcript ${writingPaused ? "paused" : "running"} (${writing})`;
+      recordingBadge.textContent = `Transcript ${transcriber.state().finishing ? "finishing" : writingPaused ? "paused" : "running"} (${writing})`;
     }
     if (inPop) {
       topbar.append(callControl({ key: "back", icon: "back", label: "Back to the page", caption: "Back to page", onClick: () => callPopWindow?.close() }), ...recordingBadge ? [recordingBadge] : []);
@@ -10799,12 +10804,13 @@
     const transcriptControl = canTranscribe && (ts.running || !state.transcribedBy.length) ? callControl({
       key: "transcript",
       icon: "transcript",
-      label: ts.running ? "Stop transcript" : ts.progress != null ? `Loading model ${ts.progress}%` : "Transcribe",
-      caption: ts.running ? "Stop transcript" : ts.progress != null ? `Loading ${ts.progress}%` : "Transcribe",
-      tone: ts.running ? "on" : "",
+      label: ts.finishing ? "Finishing the transcript" : ts.running ? "Stop transcript" : ts.progress != null ? `Loading model ${ts.progress}%` : "Transcribe",
+      caption: ts.finishing ? "Finishing\u2026" : ts.running ? "Stop transcript" : ts.progress != null ? `Loading ${ts.progress}%` : "Transcribe",
+      tone: ts.finishing ? "on busy" : ts.running ? "on" : "",
+      disabled: ts.finishing,
       onClick: () => toggleTranscript()
     }) : null;
-    const pauseControl = canTranscribe && ts.running ? callControl({
+    const pauseControl = canTranscribe && ts.running && !ts.finishing ? callControl({
       key: "transcript-pause",
       icon: ts.paused ? "resume" : "pause",
       label: ts.paused ? "Resume transcript" : "Pause transcript",
@@ -10877,9 +10883,10 @@
     status.textContent = [
       state.peers.length ? "" : "Waiting for the others to join\u2026",
       big ? "Tap the big picture to go back to all." : state.peers.length ? "Tap a picture to make it big." : "",
-      ts.running && ts.paused ? `Transcription paused on this device (${ts.lines} lines so far). Nothing is written down until you resume it.` : "",
-      ts.running && !ts.paused ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ""}). Say "Hey <name>" and a request to ask a colleague in #team.` : "",
-      ts.running && !ts.paused && lastHeard ? `Heard: ${lastHeard.speaker}: ${lastHeard.text.length > 90 ? `${lastHeard.text.slice(0, 90)}\u2026` : lastHeard.text}` : "",
+      ts.finishing ? `Finishing the transcript: writing down what was said last${ts.queued ? ` (${ts.queued} ${ts.queued === 1 ? "piece" : "pieces"} left)` : ""}. It is posted to #team when done.` : "",
+      ts.running && !ts.finishing && ts.paused ? `Transcription paused on this device (${ts.lines} lines so far). Nothing is written down until you resume it.` : "",
+      ts.running && !ts.finishing && !ts.paused ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ""}). Say "Hey <name>" and a request to ask a colleague in #team.` : "",
+      ts.running && !ts.finishing && !ts.paused && lastHeard ? `Heard: ${lastHeard.speaker}: ${lastHeard.text.length > 90 ? `${lastHeard.text.slice(0, 90)}\u2026` : lastHeard.text}` : "",
       wakeListener.active() ? `${wakeListener.active().colleague.name} is listening to ${wakeListener.active().speaker}. Say "${wakeListener.active().colleague.name} Ende" to send, "${wakeListener.active().colleague.name} abbrechen" to drop it.` : "",
       others.length ? `Transcription ${state.transcriptPaused ? "paused" : "running"} (${others.join(", ")}).` : "",
       callPopupBlocked ? "The browser blocked the new window. Allow pop-ups for this page and try again." : ""
@@ -11300,6 +11307,7 @@ ${source}`;
   var transcriptChannelId = null;
   var awaitingTranscriptEcho = null;
   async function toggleTranscript() {
+    if (transcriber.state().finishing) return;
     if (transcriber.state().running) {
       await finishTranscript();
       return;
@@ -11340,7 +11348,7 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
   })();
   function togglePauseTranscript() {
     const ts = transcriber.state();
-    if (!ts.running) return;
+    if (!ts.running || ts.finishing) return;
     if (ts.paused) transcriber.resume();
     else transcriber.pause();
     const paused = transcriber.state().paused;

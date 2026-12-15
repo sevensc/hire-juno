@@ -62,7 +62,8 @@ test('pausing a transcript stops listening and keeps the lines; resuming listens
   try {
     const { createTranscriber } = await import('../chat/src/transcribe.js');
     const changes = [];
-    const transcriber = createTranscriber({ onChange: (s) => changes.push(s.paused) });
+    let finishingSeen = false;
+    const transcriber = createTranscriber({ onChange: (s) => { changes.push(s.paused); if (s.finishing) finishingSeen = true; } });
     const stream = { getAudioTracks: () => [{}] };
     const people = [{ key: 'a', stream, name: 'Ann' }];
 
@@ -91,6 +92,8 @@ test('pausing a transcript stops listening and keeps the lines; resuming listens
     assert.equal(transcriber.state().running, false);
     assert.equal(transcriber.state().paused, false, 'a new transcript starts unpaused');
     assert.ok(changes.includes(true));
+    assert.equal(finishingSeen, true, 'the page is told while the last pieces are written down');
+    assert.equal(transcriber.state().finishing, false, 'and that it is over afterwards');
   } finally {
     for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete globalThis[k]; else globalThis[k] = v; }
   }

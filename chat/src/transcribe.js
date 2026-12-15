@@ -46,7 +46,7 @@ export function createTranscriber({ language = 'german', onChange, onLine } = {}
 
   const changed = () => onChange?.(state());
   function state() {
-    return { running: Boolean(startedAt), paused, device, model: modelName, progress, lines: lines.length, queued: queue.length + (busy ? 1 : 0), lastMs, ready: Boolean(device) };
+    return { running: Boolean(startedAt), paused, finishing: stopping, device, model: modelName, progress, lines: lines.length, queued: queue.length + (busy ? 1 : 0), lastMs, ready: Boolean(device) };
   }
 
   function loadWorker() {
@@ -204,6 +204,7 @@ export function createTranscriber({ language = 'german', onChange, onLine } = {}
       if (!startedAt || stopping) return null;
       stopping = true;
       for (const k of [...sources.keys()]) detach(k);
+      changed(); // "finishing" is visible while the last pieces are written down
       for (let i = 0; i < 600 && (queue.length || busy); i++) await new Promise((r) => setTimeout(r, 200));
       const result = { startedAt, endedAt: Date.now(), model: modelName, lines: [...lines].sort((a, b) => a.at - b.at) };
       startedAt = null;
