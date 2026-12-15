@@ -4465,6 +4465,8 @@ const CALL_ICON_PATHS = {
   cam: '<rect x="2" y="6" width="14" height="12" rx="2"/><path d="M16 10l6-3v10l-6-3z"/>',
   camOff: '<path d="M10.5 6H14a2 2 0 0 1 2 2v3.5l6-4.5v10"/><path d="M16 16v0a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h1"/><line x1="2" y1="2" x2="22" y2="22"/>',
   share: '<rect x="2" y="4" width="20" height="13" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="12" y1="13.5" x2="12" y2="7.5"/><polyline points="9.5 10 12 7.5 14.5 10"/>',
+  pause: '<line x1="9" y1="5" x2="9" y2="19"/><line x1="15" y1="5" x2="15" y2="19"/>',
+  resume: '<polygon points="7 4 20 12 7 20 7 4"/>',
   transcript: '<rect x="3" y="5" width="18" height="14" rx="2"/><line x1="7" y1="10" x2="13" y2="10"/><line x1="15.5" y1="10" x2="17" y2="10"/><line x1="7" y1="14" x2="9" y2="14"/><line x1="11.5" y1="14" x2="17" y2="14"/>',
   chat: '<path d="M4 4h16v12H8l-4 4V4z"/><line x1="8" y1="9" x2="16" y2="9"/><line x1="8" y1="13" x2="13" y2="13"/>',
   settings: '<line x1="5" y1="4" x2="5" y2="20"/><circle cx="5" cy="9" r="2"/><line x1="12" y1="4" x2="12" y2="20"/><circle cx="12" cy="15" r="2"/><line x1="19" y1="4" x2="19" y2="20"/><circle cx="19" cy="7" r="2"/>',
@@ -4900,12 +4902,13 @@ function renderCall(state) {
   // While a transcript is written, by this device or another one in the call,
   // everybody can see it, at any time, not only in the status line below.
   const writing = transcriber.state().running ? 'this device' : state.transcribedBy.map(roomMemberName).join(', ');
+  const writingPaused = transcriber.state().running ? transcriber.state().paused : state.transcriptPaused;
   let recordingBadge = null;
   if (writing) {
     recordingBadge = document.createElement('span');
     recordingBadge.className = 'call-topbar__badge';
     recordingBadge.setAttribute('role', 'status');
-    recordingBadge.textContent = `Transcript running (${writing})`;
+    recordingBadge.textContent = `Transcript ${writingPaused ? 'paused' : 'running'} (${writing})`;
   }
   if (inPop) {
     topbar.append(callControl({ key: 'back', icon: 'back', label: 'Back to the page', caption: 'Back to page', onClick: () => callPopWindow?.close() }), ...(recordingBadge ? [recordingBadge] : []));
@@ -4940,6 +4943,17 @@ function renderCall(state) {
       caption: ts.running ? 'Stop transcript' : ts.progress != null ? `Loading ${ts.progress}%` : 'Transcribe',
       tone: ts.running ? 'on' : '',
       onClick: () => toggleTranscript(),
+    })
+    : null;
+  // Pause keeps the transcript and stops listening until it is resumed.
+  const pauseControl = canTranscribe && ts.running
+    ? callControl({
+      key: 'transcript-pause',
+      icon: ts.paused ? 'resume' : 'pause',
+      label: ts.paused ? 'Resume transcript' : 'Pause transcript',
+      caption: ts.paused ? 'Resume' : 'Pause',
+      tone: ts.paused ? 'on' : '',
+      onClick: () => togglePauseTranscript(),
     })
     : null;
   const shareControl = state.canShareScreen
@@ -5001,7 +5015,7 @@ function renderCall(state) {
   const controls = document.createElement('div');
   controls.className = 'call-controls';
   controls.append(
-    group(micControl(), camControl(), shareControl, transcriptControl),
+    group(micControl(), camControl(), shareControl, transcriptControl, pauseControl),
     group(chatControl, settingsControl),
     group(leaveControl()),
   );
@@ -5011,10 +5025,11 @@ function renderCall(state) {
   status.textContent = [
     state.peers.length ? '' : 'Waiting for the others to join…',
     big ? 'Tap the big picture to go back to all.' : state.peers.length ? 'Tap a picture to make it big.' : '',
-    ts.running ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ''}). Say "Hey <name>" and a request to ask a colleague in #team.` : '',
-    ts.running && lastHeard ? `Heard: ${lastHeard.speaker}: ${lastHeard.text.length > 90 ? `${lastHeard.text.slice(0, 90)}…` : lastHeard.text}` : '',
+    ts.running && ts.paused ? `Transcription paused on this device (${ts.lines} lines so far). Nothing is written down until you resume it.` : '',
+    ts.running && !ts.paused ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ''}). Say "Hey <name>" and a request to ask a colleague in #team.` : '',
+    ts.running && !ts.paused && lastHeard ? `Heard: ${lastHeard.speaker}: ${lastHeard.text.length > 90 ? `${lastHeard.text.slice(0, 90)}…` : lastHeard.text}` : '',
     wakeListener.active() ? `${wakeListener.active().colleague.name} is listening to ${wakeListener.active().speaker}. Say "${wakeListener.active().colleague.name} Ende" to send, "${wakeListener.active().colleague.name} abbrechen" to drop it.` : '',
-    others.length ? `Transcription running (${others.join(', ')}).` : '',
+    others.length ? `Transcription ${state.transcriptPaused ? 'paused' : 'running'} (${others.join(', ')}).` : '',
     callPopupBlocked ? 'The browser blocked the new window. Allow pop-ups for this page and try again.' : '',
   ].filter(Boolean).join(' ');
   const layout = document.createElement('div');
@@ -5518,6 +5533,18 @@ async function toggleTranscript() {
     awaitingTranscriptEcho = `${title} (recovered)`;
   }
 })();
+
+// Stops listening for a while without ending the transcript, or goes on.
+function togglePauseTranscript() {
+  const ts = transcriber.state();
+  if (!ts.running) return;
+  if (ts.paused) transcriber.resume();
+  else transcriber.pause();
+  const paused = transcriber.state().paused;
+  call.announceTranscribing(true, paused);
+  callSounds.play(paused ? 'transcriptOff' : 'transcriptOn');
+  renderCall(call.state());
+}
 
 // Posts the transcript to the team room and tells the call it ended.
 async function finishTranscript() {

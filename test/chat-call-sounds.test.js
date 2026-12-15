@@ -121,3 +121,23 @@ test('somebody joining, leaving and writing a transcript is told once, and only 
   await tick();
   assert.deepEqual(events.map((e) => [e[0], e[1]]), [['transcribing', true], ['transcribing', false], ['peer-left', undefined]]);
 });
+
+test('a pause of somebody else\'s transcript is told as it changes, and shows in the state', async () => {
+  const { call, events } = newCall();
+  await call.join();
+  call.onSignal('cy', { kind: 'join', tab: 'zz2' });
+  await tick();
+  events.length = 0;
+  call.onSignal('cy', { kind: 'transcribing', tab: 'zz2', on: true });
+  assert.equal(call.state().transcriptPaused, false);
+  call.onSignal('cy', { kind: 'transcribing', tab: 'zz2', on: true, paused: true });
+  call.onSignal('cy', { kind: 'transcribing', tab: 'zz2', on: true, paused: true }); // same again: no sound
+  assert.equal(call.state().transcriptPaused, true);
+  assert.deepEqual(call.state().transcribedBy.length, 1, 'still the one transcript, nobody starts a second');
+  call.onSignal('cy', { kind: 'transcribing', tab: 'zz2', on: true, paused: false });
+  assert.equal(call.state().transcriptPaused, false);
+  call.onSignal('cy', { kind: 'transcribing', tab: 'zz2', on: true, paused: true });
+  call.onSignal('cy', { kind: 'transcribing', tab: 'zz2', on: false });
+  assert.equal(call.state().transcriptPaused, false, 'a stopped transcript is not paused');
+  assert.deepEqual(events.map((e) => [e[0], e[1]]), [['transcribing', true], ['transcribing', false], ['transcribing', true], ['transcribing', false], ['transcribing', false]]);
+});

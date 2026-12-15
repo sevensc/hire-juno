@@ -53,6 +53,7 @@ export function createCallController({ sendSignal, fetchIce, onChange, onEvent, 
   let screen = null; // MediaStream of a shared screen, while sharing
   const sharingPeers = new Set(); // keys of peers sharing their screen
   const transcribing = new Map(); // key -> member of tabs writing a transcript
+  const transcriptPaused = new Set(); // keys of those tabs that have paused it
   const away = new Set(); // keys of peers whose app is in the background
 
   const key = (member, t) => `${member}:${t}`;
@@ -69,6 +70,7 @@ export function createCallController({ sendSignal, fetchIce, onChange, onEvent, 
       joined,
       me,
       transcribedBy: [...new Set(transcribing.values())],
+      transcriptPaused: transcriptPaused.size > 0,
       micOn,
       camOn,
       quality,
@@ -194,6 +196,7 @@ export function createCallController({ sendSignal, fetchIce, onChange, onEvent, 
     peers.delete(k);
     sharingPeers.delete(k);
     transcribing.delete(k);
+    transcriptPaused.delete(k);
     away.delete(k);
     try { peer.pc.close(); } catch { /* already closed */ }
     changed();
@@ -262,12 +265,19 @@ export function createCallController({ sendSignal, fetchIce, onChange, onEvent, 
         else away.delete(k);
         changed();
         return;
-      case 'transcribing':
-        if (joined && Boolean(data.on) !== transcribing.has(k)) happened('transcribing', { on: Boolean(data.on), member: from });
-        if (data.on) transcribing.set(k, from);
+      case 'transcribing': {
+        const on = Boolean(data.on);
+        const wasPaused = transcriptPaused.has(k);
+        const nowPaused = on && Boolean(data.paused);
+        if (joined && on !== transcribing.has(k)) happened('transcribing', { on, member: from });
+        else if (joined && on && nowPaused !== wasPaused) happened('transcribing', { on: !nowPaused, member: from });
+        if (on) transcribing.set(k, from);
         else transcribing.delete(k);
+        if (nowPaused) transcriptPaused.add(k);
+        else transcriptPaused.delete(k);
         changed();
         return;
+      }
       case 'sharing':
         if (data.on) sharingPeers.add(k);
         else sharingPeers.delete(k);
@@ -408,9 +418,10 @@ export function createCallController({ sendSignal, fetchIce, onChange, onEvent, 
     setAway(on) {
       if (joined) send('*', { kind: 'away', on });
     },
-    // Tells everyone in the call that this tab writes a transcript, or stopped.
-    announceTranscribing(on) {
-      send('*', { kind: 'transcribing', on });
+    // Tells everyone in the call that this tab writes a transcript, or stopped;
+    // `paused` says it is not listening for the moment.
+    announceTranscribing(on, paused = false) {
+      send('*', { kind: 'transcribing', on, paused: on && paused });
     },
     leave() {
       if (!joined) return;

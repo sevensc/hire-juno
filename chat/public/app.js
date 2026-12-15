@@ -6084,6 +6084,7 @@
     let screen = null;
     const sharingPeers = /* @__PURE__ */ new Set();
     const transcribing = /* @__PURE__ */ new Map();
+    const transcriptPaused = /* @__PURE__ */ new Set();
     const away = /* @__PURE__ */ new Set();
     const key = (member, t4) => `${member}:${t4}`;
     const myKey = () => key(me, tab);
@@ -6095,6 +6096,7 @@
         joined,
         me,
         transcribedBy: [...new Set(transcribing.values())],
+        transcriptPaused: transcriptPaused.size > 0,
         micOn,
         camOn,
         quality,
@@ -6204,6 +6206,7 @@
       peers.delete(k3);
       sharingPeers.delete(k3);
       transcribing.delete(k3);
+      transcriptPaused.delete(k3);
       away.delete(k3);
       try {
         peer.pc.close();
@@ -6266,12 +6269,19 @@
           else away.delete(k3);
           changed();
           return;
-        case "transcribing":
-          if (joined && Boolean(data.on) !== transcribing.has(k3)) happened("transcribing", { on: Boolean(data.on), member: from });
-          if (data.on) transcribing.set(k3, from);
+        case "transcribing": {
+          const on = Boolean(data.on);
+          const wasPaused = transcriptPaused.has(k3);
+          const nowPaused = on && Boolean(data.paused);
+          if (joined && on !== transcribing.has(k3)) happened("transcribing", { on, member: from });
+          else if (joined && on && nowPaused !== wasPaused) happened("transcribing", { on: !nowPaused, member: from });
+          if (on) transcribing.set(k3, from);
           else transcribing.delete(k3);
+          if (nowPaused) transcriptPaused.add(k3);
+          else transcriptPaused.delete(k3);
           changed();
           return;
+        }
         case "sharing":
           if (data.on) sharingPeers.add(k3);
           else sharingPeers.delete(k3);
@@ -6403,9 +6413,10 @@
       setAway(on) {
         if (joined) send("*", { kind: "away", on });
       },
-      // Tells everyone in the call that this tab writes a transcript, or stopped.
-      announceTranscribing(on) {
-        send("*", { kind: "transcribing", on });
+      // Tells everyone in the call that this tab writes a transcript, or stopped;
+      // `paused` says it is not listening for the moment.
+      announceTranscribing(on, paused = false) {
+        send("*", { kind: "transcribing", on, paused: on && paused });
       },
       leave() {
         if (!joined) return;
@@ -6742,10 +6753,11 @@
     let nextId = 1;
     let startedAt = null;
     let stopping = false;
+    let paused = false;
     let lastMs = null;
     const changed = () => onChange?.(state());
     function state() {
-      return { running: Boolean(startedAt), device, model: modelName, progress, lines: lines.length, queued: queue.length + (busy ? 1 : 0), lastMs, ready: Boolean(device) };
+      return { running: Boolean(startedAt), paused, device, model: modelName, progress, lines: lines.length, queued: queue.length + (busy ? 1 : 0), lastMs, ready: Boolean(device) };
     }
     function loadWorker() {
       if (ready) return ready;
@@ -6861,15 +6873,31 @@
       async start() {
         await loadWorker();
         startedAt = Date.now();
+        paused = false;
         lines.length = 0;
         changed();
       },
       // Keeps the set of transcribed tracks equal to the call's participants.
       sync(participants) {
-        if (!startedAt) return;
+        if (!startedAt || paused) return;
         const keys = new Set(participants.map((p3) => p3.key));
         for (const p3 of participants) attach(p3.key, p3.stream, p3.name);
         for (const k3 of [...sources.keys()]) if (!keys.has(k3)) detach(k3);
+      },
+      // Stops listening without ending the transcript: what is said meanwhile
+      // is not written down, what was said so far stays. Pieces already being
+      // recognised still land in the transcript.
+      pause() {
+        if (!startedAt || paused || stopping) return;
+        paused = true;
+        for (const k3 of [...sources.keys()]) detach(k3);
+        changed();
+      },
+      // Listens again; the next sync() picks the call's tracks up.
+      resume() {
+        if (!startedAt || !paused) return;
+        paused = false;
+        changed();
       },
       // What has been written down so far, same shape as stop() returns; for
       // the backup that survives a crash of the page.
@@ -6886,6 +6914,7 @@
         const result = { startedAt, endedAt: Date.now(), model: modelName, lines: [...lines].sort((a3, b2) => a3.at - b2.at) };
         startedAt = null;
         stopping = false;
+        paused = false;
         changed();
         return result;
       }
@@ -10325,6 +10354,8 @@
     cam: '<rect x="2" y="6" width="14" height="12" rx="2"/><path d="M16 10l6-3v10l-6-3z"/>',
     camOff: '<path d="M10.5 6H14a2 2 0 0 1 2 2v3.5l6-4.5v10"/><path d="M16 16v0a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h1"/><line x1="2" y1="2" x2="22" y2="22"/>',
     share: '<rect x="2" y="4" width="20" height="13" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="12" y1="13.5" x2="12" y2="7.5"/><polyline points="9.5 10 12 7.5 14.5 10"/>',
+    pause: '<line x1="9" y1="5" x2="9" y2="19"/><line x1="15" y1="5" x2="15" y2="19"/>',
+    resume: '<polygon points="7 4 20 12 7 20 7 4"/>',
     transcript: '<rect x="3" y="5" width="18" height="14" rx="2"/><line x1="7" y1="10" x2="13" y2="10"/><line x1="15.5" y1="10" x2="17" y2="10"/><line x1="7" y1="14" x2="9" y2="14"/><line x1="11.5" y1="14" x2="17" y2="14"/>',
     chat: '<path d="M4 4h16v12H8l-4 4V4z"/><line x1="8" y1="9" x2="16" y2="9"/><line x1="8" y1="13" x2="13" y2="13"/>',
     settings: '<line x1="5" y1="4" x2="5" y2="20"/><circle cx="5" cy="9" r="2"/><line x1="12" y1="4" x2="12" y2="20"/><circle cx="12" cy="15" r="2"/><line x1="19" y1="4" x2="19" y2="20"/><circle cx="19" cy="7" r="2"/>',
@@ -10724,12 +10755,13 @@
     const spacer = document.createElement("span");
     spacer.className = "call-topbar__spacer";
     const writing = transcriber.state().running ? "this device" : state.transcribedBy.map(roomMemberName).join(", ");
+    const writingPaused = transcriber.state().running ? transcriber.state().paused : state.transcriptPaused;
     let recordingBadge = null;
     if (writing) {
       recordingBadge = document.createElement("span");
       recordingBadge.className = "call-topbar__badge";
       recordingBadge.setAttribute("role", "status");
-      recordingBadge.textContent = `Transcript running (${writing})`;
+      recordingBadge.textContent = `Transcript ${writingPaused ? "paused" : "running"} (${writing})`;
     }
     if (inPop) {
       topbar.append(callControl({ key: "back", icon: "back", label: "Back to the page", caption: "Back to page", onClick: () => callPopWindow?.close() }), ...recordingBadge ? [recordingBadge] : []);
@@ -10760,6 +10792,14 @@
       caption: ts.running ? "Stop transcript" : ts.progress != null ? `Loading ${ts.progress}%` : "Transcribe",
       tone: ts.running ? "on" : "",
       onClick: () => toggleTranscript()
+    }) : null;
+    const pauseControl = canTranscribe && ts.running ? callControl({
+      key: "transcript-pause",
+      icon: ts.paused ? "resume" : "pause",
+      label: ts.paused ? "Resume transcript" : "Pause transcript",
+      caption: ts.paused ? "Resume" : "Pause",
+      tone: ts.paused ? "on" : "",
+      onClick: () => togglePauseTranscript()
     }) : null;
     const shareControl = state.canShareScreen ? callControl({
       key: "share",
@@ -10816,7 +10856,7 @@
     const controls = document.createElement("div");
     controls.className = "call-controls";
     controls.append(
-      group(micControl(), camControl(), shareControl, transcriptControl),
+      group(micControl(), camControl(), shareControl, transcriptControl, pauseControl),
       group(chatControl, settingsControl),
       group(leaveControl())
     );
@@ -10826,10 +10866,11 @@
     status.textContent = [
       state.peers.length ? "" : "Waiting for the others to join\u2026",
       big ? "Tap the big picture to go back to all." : state.peers.length ? "Tap a picture to make it big." : "",
-      ts.running ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ""}). Say "Hey <name>" and a request to ask a colleague in #team.` : "",
-      ts.running && lastHeard ? `Heard: ${lastHeard.speaker}: ${lastHeard.text.length > 90 ? `${lastHeard.text.slice(0, 90)}\u2026` : lastHeard.text}` : "",
+      ts.running && ts.paused ? `Transcription paused on this device (${ts.lines} lines so far). Nothing is written down until you resume it.` : "",
+      ts.running && !ts.paused ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ""}). Say "Hey <name>" and a request to ask a colleague in #team.` : "",
+      ts.running && !ts.paused && lastHeard ? `Heard: ${lastHeard.speaker}: ${lastHeard.text.length > 90 ? `${lastHeard.text.slice(0, 90)}\u2026` : lastHeard.text}` : "",
       wakeListener.active() ? `${wakeListener.active().colleague.name} is listening to ${wakeListener.active().speaker}. Say "${wakeListener.active().colleague.name} Ende" to send, "${wakeListener.active().colleague.name} abbrechen" to drop it.` : "",
-      others.length ? `Transcription running (${others.join(", ")}).` : "",
+      others.length ? `Transcription ${state.transcriptPaused ? "paused" : "running"} (${others.join(", ")}).` : "",
       callPopupBlocked ? "The browser blocked the new window. Allow pop-ups for this page and try again." : ""
     ].filter(Boolean).join(" ");
     const layout = document.createElement("div");
@@ -11286,6 +11327,16 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
       awaitingTranscriptEcho = `${title} (recovered)`;
     }
   })();
+  function togglePauseTranscript() {
+    const ts = transcriber.state();
+    if (!ts.running) return;
+    if (ts.paused) transcriber.resume();
+    else transcriber.pause();
+    const paused = transcriber.state().paused;
+    call.announceTranscribing(true, paused);
+    callSounds.play(paused ? "transcriptOff" : "transcriptOn");
+    renderCall(call.state());
+  }
   async function finishTranscript() {
     call.announceTranscribing(false);
     callSounds.play("transcriptOff");

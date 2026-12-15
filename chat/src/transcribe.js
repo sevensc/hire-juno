@@ -41,11 +41,12 @@ export function createTranscriber({ language = 'german', onChange, onLine } = {}
   let nextId = 1;
   let startedAt = null;
   let stopping = false;
+  let paused = false;
   let lastMs = null;
 
   const changed = () => onChange?.(state());
   function state() {
-    return { running: Boolean(startedAt), device, model: modelName, progress, lines: lines.length, queued: queue.length + (busy ? 1 : 0), lastMs, ready: Boolean(device) };
+    return { running: Boolean(startedAt), paused, device, model: modelName, progress, lines: lines.length, queued: queue.length + (busy ? 1 : 0), lastMs, ready: Boolean(device) };
   }
 
   function loadWorker() {
@@ -166,15 +167,31 @@ export function createTranscriber({ language = 'german', onChange, onLine } = {}
     async start() {
       await loadWorker();
       startedAt = Date.now();
+      paused = false;
       lines.length = 0;
       changed();
     },
     // Keeps the set of transcribed tracks equal to the call's participants.
     sync(participants) {
-      if (!startedAt) return;
+      if (!startedAt || paused) return;
       const keys = new Set(participants.map((p) => p.key));
       for (const p of participants) attach(p.key, p.stream, p.name);
       for (const k of [...sources.keys()]) if (!keys.has(k)) detach(k);
+    },
+    // Stops listening without ending the transcript: what is said meanwhile
+    // is not written down, what was said so far stays. Pieces already being
+    // recognised still land in the transcript.
+    pause() {
+      if (!startedAt || paused || stopping) return;
+      paused = true;
+      for (const k of [...sources.keys()]) detach(k);
+      changed();
+    },
+    // Listens again; the next sync() picks the call's tracks up.
+    resume() {
+      if (!startedAt || !paused) return;
+      paused = false;
+      changed();
     },
     // What has been written down so far, same shape as stop() returns; for
     // the backup that survives a crash of the page.
@@ -191,6 +208,7 @@ export function createTranscriber({ language = 'german', onChange, onLine } = {}
       const result = { startedAt, endedAt: Date.now(), model: modelName, lines: [...lines].sort((a, b) => a.at - b.at) };
       startedAt = null;
       stopping = false;
+      paused = false;
       changed();
       return result;
     },
