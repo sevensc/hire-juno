@@ -3411,6 +3411,18 @@ const handleSocketMessage = (event) => {
     return;
   }
 
+  if (update.type === 'room_message_deleted') {
+    for (const [channelId, list] of channelMessages) {
+      const kept = list.filter((m) => m.roomId !== update.id);
+      for (const m of kept) if (m.replyTo?.id === update.id) m.replyTo = { ...m.replyTo, excerpt: '' };
+      if (kept.length !== list.length || kept.some((m) => m.replyTo?.id === update.id)) channelMessages.set(channelId, kept);
+    }
+    if (reactionPickerFor === `r${update.id}`) reactionPickerFor = null;
+    if (activeChannelId && channelsById.get(activeChannelId)?.room) renderChannelMessages();
+    refreshCallChat();
+    return;
+  }
+
   if (update.type === 'room_artifact_deleted') {
     for (const [channelId, list] of channelMessages) {
       const kept = list.filter((m) => !(m.roomId != null && (update.messageIds || []).includes(m.roomId)));
@@ -6210,7 +6222,7 @@ function MessageRow({ role, avatarColleague, nameTag, item, toolText, onToggle, 
                     ? html`<button type="button" class="copy-button" aria-label="React to this message" aria-expanded=${picking ? 'true' : 'false'} onClick=${(e) => { e.stopPropagation(); toggleReactionPicker(pickerKey); }}>React</button>`
                     : null}
                   ${onDelete
-                    ? html`<button type="button" class="copy-button" aria-label="Delete this document for everybody" onClick=${onDelete}>Delete</button>`
+                    ? html`<button type="button" class="copy-button" aria-label=${item.artifact ? 'Delete this document for everybody' : 'Delete this message for everybody'} onClick=${onDelete}>Delete</button>`
                     : null}
                   ${item.text && !item.artifact
                     ? html`<button type="button" class="copy-button" aria-label="Copy message as Markdown" onClick=${(event) => copyWithFeedback(item.text, event.currentTarget)}>Copy</button>`
@@ -6574,7 +6586,9 @@ function renderChannelMessages({ forceScrollToBottom = false } = {}) {
       roomYouId=${isRoom ? channelsById.get(activeChannelId)?.room?.you?.id || null : null}
       receipt=${isRoom ? receiptLine(item) : null}
       onEmoji=${isRoom && item.roomId != null && !item.pending ? (emoji) => toggleRoomReaction(item.roomId, emoji) : null}
-      onDelete=${isRoom && item.artifact && item.roomId != null ? () => deleteRoomArtifact(item) : null}
+      onDelete=${isRoom && item.roomId != null && !item.pending
+        ? item.artifact ? () => deleteRoomArtifact(item) : isYou ? () => deleteRoomMessage(item) : null
+        : null}
     />`;
   };
 
@@ -8229,6 +8243,15 @@ document.addEventListener('keydown', (event) => {
 
 // Shows the message a reply answers, if it is loaded: scrolled into view
 // and lit up for a moment.
+// Deletes one of this person's own messages (with its pictures) from the team
+// room, for everybody.
+function deleteRoomMessage(item) {
+  if (item.roomId == null || socket.readyState !== WebSocket.OPEN) return;
+  const what = item.attachments?.length ? (item.text ? 'message and its pictures' : 'picture') : 'message';
+  if (!window.confirm(`Delete this ${what} for everybody? This cannot be undone.`)) return;
+  socket.send(JSON.stringify({ type: 'room_message_delete', id: item.roomId }));
+}
+
 // Deletes a document of the team room (a call transcript, say) and its card,
 // for everyone in the room.
 function deleteRoomArtifact(item) {

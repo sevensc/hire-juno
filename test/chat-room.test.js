@@ -381,3 +381,55 @@ test('the prompt tells the curator to ask first and cuts a very long transcript'
   assert.match(prompt, /cut here/);
   assert.ok(prompt.length < 42000);
 });
+
+test('a member can delete their own message with its picture; nobody else\'s, and not a document card', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'room-delete-'));
+  const { members, membersFile, socketPath, dbPath } = setupRoom(root);
+  const server = await runRoomServer({ socketPath, dbPath, membersFile });
+  const ana = client(socketPath, members[0].token);
+  const ben = client(socketPath, members[1].token);
+  try {
+    await Promise.all([ana.opened, ben.opened]);
+    await ana.next((m) => m.type === 'welcome');
+    await ben.next((m) => m.type === 'welcome');
+    const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString('base64');
+    ana.ws.send(JSON.stringify({ type: 'post', text: 'Secret plan', attachments: [{ name: 'shot.png', mimeType: 'image/png', data: png }] }));
+    const first = (await ben.next((m) => m.type === 'message' && m.message.text === 'Secret plan')).message;
+    const pictureId = first.attachments[0].id;
+    ben.ws.send(JSON.stringify({ type: 'post', text: 'Sounds good', replyTo: first.id }));
+    await ana.next((m) => m.type === 'message' && m.message.text === 'Sounds good');
+    ben.ws.send(JSON.stringify({ type: 'react', messageId: first.id, emoji: '👍' }));
+    await ana.next((m) => m.type === 'reactions');
+    ana.ws.send(JSON.stringify({ type: 'artifact', kind: 'document', title: 'Notes', content: 'x' }));
+    const card = (await ben.next((m) => m.type === 'message' && m.message.artifact)).message;
+
+    // Somebody else's message and a document card: refused, nothing is sent.
+    ben.ws.send(JSON.stringify({ type: 'message_delete', id: first.id }));
+    ana.ws.send(JSON.stringify({ type: 'message_delete', id: card.id }));
+    ana.ws.send(JSON.stringify({ type: 'message_delete', id: 999 }));
+    ana.ws.send(JSON.stringify({ type: 'message_delete', id: 'x' }));
+
+    ana.ws.send(JSON.stringify({ type: 'message_delete', id: first.id }));
+    const told = await ben.next((m) => m.type === 'message_deleted');
+    assert.deepEqual(told, { type: 'message_deleted', id: first.id, by: 'ana' });
+    assert.equal((await ana.next((m) => m.type === 'message_deleted')).id, first.id, 'the first one told is the real delete');
+
+    // The picture is gone, the reply stays without the quoted text, history is without the message.
+    ben.ws.send(JSON.stringify({ type: 'get_attachment', id: pictureId, ref: 1 }));
+    assert.equal((await ben.next((m) => m.type === 'attachment')).attachment, null);
+    const again = client(socketPath, members[1].token);
+    await again.opened;
+    const history = (await again.next((m) => m.type === 'welcome')).messages;
+    assert.equal(history.some((m) => m.id === first.id), false);
+    assert.equal(history.some((m) => m.id === card.id), true, 'the document card is still there');
+    const reply = history.find((m) => m.text === 'Sounds good');
+    assert.equal(reply.replyTo.id, first.id);
+    assert.equal(reply.replyTo.excerpt, '', 'the deleted text is not kept in the quote');
+    again.ws.close();
+  } finally {
+    ana.ws.close();
+    ben.ws.close();
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -9544,6 +9544,17 @@
       }
       return;
     }
+    if (update.type === "room_message_deleted") {
+      for (const [channelId, list2] of channelMessages) {
+        const kept = list2.filter((m4) => m4.roomId !== update.id);
+        for (const m4 of kept) if (m4.replyTo?.id === update.id) m4.replyTo = { ...m4.replyTo, excerpt: "" };
+        if (kept.length !== list2.length || kept.some((m4) => m4.replyTo?.id === update.id)) channelMessages.set(channelId, kept);
+      }
+      if (reactionPickerFor === `r${update.id}`) reactionPickerFor = null;
+      if (activeChannelId && channelsById.get(activeChannelId)?.room) renderChannelMessages();
+      refreshCallChat();
+      return;
+    }
     if (update.type === "room_artifact_deleted") {
       for (const [channelId, list2] of channelMessages) {
         const kept = list2.filter((m4) => !(m4.roomId != null && (update.messageIds || []).includes(m4.roomId)));
@@ -11868,7 +11879,7 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
       e3.stopPropagation();
       toggleReactionPicker(pickerKey);
     }}>React</button>` : null}
-                  ${onDelete ? m2`<button type="button" class="copy-button" aria-label="Delete this document for everybody" onClick=${onDelete}>Delete</button>` : null}
+                  ${onDelete ? m2`<button type="button" class="copy-button" aria-label=${item.artifact ? "Delete this document for everybody" : "Delete this message for everybody"} onClick=${onDelete}>Delete</button>` : null}
                   ${item.text && !item.artifact ? m2`<button type="button" class="copy-button" aria-label="Copy message as Markdown" onClick=${(event) => copyWithFeedback(item.text, event.currentTarget)}>Copy</button>` : null}
                   ${item.pending ? m2`<time class="message__time">${item.kind === "queue" ? "Queued, answered after this turn" : "Waiting, not read yet"}</time>
                         ${item.canCancel && item.clientId ? m2`<button type="button" class="withdraw-button" disabled=${Boolean(item.withdrawing)} aria-label="Withdraw this message, it has not been read yet" onClick=${onWithdraw}>Withdraw</button>` : null}` : time ? m2`<time class="message__time">${time}</time>` : null}
@@ -12122,7 +12133,7 @@ Post it to #team now? Cancel keeps it for the next time.`)) {
       roomYouId=${isRoom ? channelsById.get(activeChannelId)?.room?.you?.id || null : null}
       receipt=${isRoom ? receiptLine(item) : null}
       onEmoji=${isRoom && item.roomId != null && !item.pending ? (emoji) => toggleRoomReaction(item.roomId, emoji) : null}
-      onDelete=${isRoom && item.artifact && item.roomId != null ? () => deleteRoomArtifact(item) : null}
+      onDelete=${isRoom && item.roomId != null && !item.pending ? item.artifact ? () => deleteRoomArtifact(item) : isYou ? () => deleteRoomMessage(item) : null : null}
     />`;
     };
     R(
@@ -13312,6 +13323,12 @@ ${words}`;
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeReactionPicker();
   });
+  function deleteRoomMessage(item) {
+    if (item.roomId == null || socket.readyState !== WebSocket.OPEN) return;
+    const what = item.attachments?.length ? item.text ? "message and its pictures" : "picture" : "message";
+    if (!window.confirm(`Delete this ${what} for everybody? This cannot be undone.`)) return;
+    socket.send(JSON.stringify({ type: "room_message_delete", id: item.roomId }));
+  }
   function deleteRoomArtifact(item) {
     if (!item.artifact || socket.readyState !== WebSocket.OPEN) return;
     if (!window.confirm(`Delete \u201C${item.artifact.title}\u201D from the room for everybody? This cannot be undone.`)) return;

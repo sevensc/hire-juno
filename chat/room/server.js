@@ -129,6 +129,9 @@ export function openRoomStore(dbPath) {
   const artifactById = db.prepare('SELECT * FROM room_artifacts WHERE id = ?');
   const artifactMessages = db.prepare('SELECT id, artifact FROM room_messages WHERE artifact IS NOT NULL');
   const dropMessage = db.prepare('DELETE FROM room_messages WHERE id = ?');
+  const dropAttachment = db.prepare('DELETE FROM room_attachments WHERE id = ?');
+  const repliesRows = db.prepare('SELECT id, reply_to FROM room_messages WHERE reply_to IS NOT NULL');
+  const setReplyTo = db.prepare('UPDATE room_messages SET reply_to = ? WHERE id = ?');
   const dropArtifact = db.prepare('DELETE FROM room_artifacts WHERE id = ?');
   // Open questions of the team: what someone marked with ❓, until someone
   // marks it as done.
@@ -284,6 +287,24 @@ export function openRoomStore(dbPath) {
       }
       dropArtifact.run(id);
       return messageIds;
+    },
+    // Removes one message of this member, with its pictures and reactions.
+    // Replies keep only that they answered something: the quoted text goes.
+    // Returns true, or false if there is no such message, it is somebody
+    // else's, or it is the card of a document (those have their own delete).
+    deleteMessage(id, memberId) {
+      const row = messageById.get(id);
+      if (!row || row.member_id !== memberId || row.artifact) return false;
+      const attachments = row.attachments ? JSON.parse(row.attachments) : [];
+      for (const a of attachments) dropAttachment.run(a.id);
+      db.prepare('DELETE FROM room_reactions WHERE message_id = ?').run(id);
+      dropMessage.run(id);
+      for (const reply of repliesRows.all()) {
+        let ref;
+        try { ref = JSON.parse(reply.reply_to); } catch { continue; }
+        if (ref?.id === id) setReplyTo.run(JSON.stringify({ ...ref, excerpt: '' }), reply.id);
+      }
+      return true;
     },
     attachment(id) {
       const row = attachmentById.get(id);
@@ -470,6 +491,12 @@ export async function runRoomServer({ socketPath, dbPath, membersFile }) {
           const messageIds = Number.isInteger(payload.id) ? store.deleteArtifact(payload.id) : null;
           if (!messageIds) return;
           for (const client of clients) send(client, { type: 'artifact_deleted', id: payload.id, messageIds, by: member.id });
+          return;
+        }
+        // Deletes one of this member's own messages, for everyone.
+        if (payload.type === 'message_delete') {
+          if (!Number.isInteger(payload.id) || !store.deleteMessage(payload.id, member.id)) return;
+          for (const client of clients) send(client, { type: 'message_deleted', id: payload.id, by: member.id });
           return;
         }
         if (payload.type === 'read') {
