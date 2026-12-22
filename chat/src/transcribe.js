@@ -8,6 +8,9 @@ const MAX_SECONDS = 20;
 const MIN_SECONDS = 2;
 const PAUSE_SECONDS = 0.8;
 const QUIET = 0.008; // RMS below this counts as silence
+// Stopping waits for the queue as long as pieces keep being written down; it
+// gives up only when nothing has finished for this long (a stuck worker).
+const STALL_MS = 120000;
 
 // Sentences Whisper tends to invent for silence or music (it learned from
 // subtitled videos). A piece made only of these is dropped.
@@ -28,7 +31,7 @@ export function cleanPiece(text) {
   return kept.join(' ');
 }
 
-export function createTranscriber({ language = 'german', onChange, onLine } = {}) {
+export function createTranscriber({ language = 'german', onChange, onLine, stallMs = STALL_MS } = {}) {
   let worker = null;
   let ready = null;
   let device = null;
@@ -43,10 +46,11 @@ export function createTranscriber({ language = 'german', onChange, onLine } = {}
   let stopping = false;
   let paused = false;
   let lastMs = null;
+  let lastProgressAt = Date.now();
 
   const changed = () => onChange?.(state());
   function state() {
-    return { running: Boolean(startedAt), paused, finishing: stopping, device, model: modelName, progress, lines: lines.length, queued: queue.length + (busy ? 1 : 0), lastMs, ready: Boolean(device) };
+    return { running: Boolean(startedAt), paused, finishing: stopping, device, model: modelName, progress, lines: lines.length, queued: queue.length + (busy ? 1 : 0), backlogSeconds: Math.round(queue.reduce((sum, p) => sum + p.audio.length / RATE, 0)), lastMs, ready: Boolean(device) };
   }
 
   function loadWorker() {
@@ -80,6 +84,7 @@ export function createTranscriber({ language = 'german', onChange, onLine } = {}
     const meta = pending.get(msg.id);
     pending.delete(msg.id);
     busy = false;
+    lastProgressAt = Date.now();
     if (msg.type === 'text') {
       lastMs = msg.ms;
       const text = cleanPiece(msg.text);
@@ -205,8 +210,11 @@ export function createTranscriber({ language = 'german', onChange, onLine } = {}
       stopping = true;
       for (const k of [...sources.keys()]) detach(k);
       changed(); // "finishing" is visible while the last pieces are written down
-      for (let i = 0; i < 600 && (queue.length || busy); i++) await new Promise((r) => setTimeout(r, 200));
-      const result = { startedAt, endedAt: Date.now(), model: modelName, lines: [...lines].sort((a, b) => a.at - b.at) };
+      lastProgressAt = Date.now();
+      while ((queue.length || busy) && Date.now() - lastProgressAt < stallMs) await new Promise((r) => setTimeout(r, 200));
+      const dropped = queue.length + (busy ? 1 : 0);
+      queue.length = 0;
+      const result = { startedAt, endedAt: Date.now(), model: modelName, lines: [...lines].sort((a, b) => a.at - b.at), dropped };
       startedAt = null;
       stopping = false;
       paused = false;
@@ -235,13 +243,14 @@ export function clearTranscriptBackup(storage = globalThis.localStorage) {
 
 // The transcript as an artifact of the team room: a title for the card in
 // the conversation and the full text as Markdown.
-export function transcriptArtifact({ startedAt, endedAt, model, lines }) {
+export function transcriptArtifact({ startedAt, endedAt, model, lines, dropped = 0 }) {
   const date = new Date(startedAt).toLocaleDateString([], { day: '2-digit', month: '2-digit', year: 'numeric' });
   const time = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   const title = `Call transcript ${date}, ${time(startedAt)}–${time(endedAt)}`;
   const speakers = [...new Set(lines.map((l) => l.speaker))];
   const parts = [`# ${title}`, '', `Speakers: ${speakers.join(', ') || '–'}${model ? ` · Recognised with ${model} on the device that recorded it` : ''}`, ''];
   if (!lines.length) parts.push('Nothing was recognised.');
+  if (dropped > 0) parts.push(`*Note: ${dropped} ${dropped === 1 ? 'piece' : 'pieces'} at the end could not be recognised in time and ${dropped === 1 ? 'is' : 'are'} missing.*`, '');
   let last = null;
   for (const line of lines) {
     if (line.speaker !== last) parts.push('', `**${line.speaker}** (${time(line.at)})`);

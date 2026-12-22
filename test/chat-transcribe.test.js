@@ -98,3 +98,61 @@ test('pausing a transcript stops listening and keeps the lines; resuming listens
     for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete globalThis[k]; else globalThis[k] = v; }
   }
 });
+
+// Drives a transcriber with a fake worker and fake audio: each loud block of
+// samples followed by a quiet one becomes one piece in the queue.
+async function transcriberWithFakeWorker({ answerAfterMs, stallMs }) {
+  const saved = { Worker: globalThis.Worker, AudioContext: globalThis.AudioContext, MediaStream: globalThis.MediaStream, location: globalThis.location };
+  const processors = [];
+  globalThis.location = { href: 'http://localhost/' };
+  globalThis.Worker = class {
+    postMessage(msg) {
+      if (msg.type === 'load') queueMicrotask(() => this.onmessage({ data: { type: 'ready', device: 'cpu', model: 'test' } }));
+      if (msg.type === 'chunk' && answerAfterMs != null) setTimeout(() => this.onmessage({ data: { type: 'text', id: msg.id, text: `Satz ${msg.id}.`, ms: 1 } }), answerAfterMs);
+    }
+  };
+  globalThis.MediaStream = class { constructor(tracks) { this.tracks = tracks; } };
+  globalThis.AudioContext = class {
+    constructor() { this.sampleRate = 16000; this.destination = {}; }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+    createScriptProcessor() { const node = { connect() {}, disconnect() {} }; processors.push(node); return node; }
+    close() { return Promise.resolve(); }
+  };
+  const { createTranscriber } = await import('../chat/src/transcribe.js');
+  const transcriber = createTranscriber({ stallMs });
+  await transcriber.start();
+  transcriber.sync([{ key: 'a', stream: { getAudioTracks: () => [{}] }, name: 'Ann' }]);
+  const speak = (pieces) => {
+    const loud = { inputBuffer: { getChannelData: () => new Float32Array(16000 * 3).fill(0.5) } };
+    const quiet = { inputBuffer: { getChannelData: () => new Float32Array(16000 * 1).fill(0) } };
+    for (let i = 0; i < pieces; i++) { processors[0].onaudioprocess(loud); processors[0].onaudioprocess(quiet); }
+  };
+  const restore = () => { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete globalThis[k]; else globalThis[k] = v; } };
+  return { transcriber, speak, restore };
+}
+
+test('stopping waits for a long queue as long as pieces keep being written down', async () => {
+  const { transcriber, speak, restore } = await transcriberWithFakeWorker({ answerAfterMs: 120, stallMs: 400 });
+  try {
+    speak(8); // eight pieces, about a second to write down: longer than stallMs in total
+    assert.ok(transcriber.state().queued >= 7);
+    assert.ok(transcriber.state().backlogSeconds >= 20, 'the waiting speech is counted in seconds');
+    const result = await transcriber.stop();
+    assert.equal(result.lines.length, 8, 'every piece made it into the transcript');
+    assert.equal(result.dropped, 0);
+    assert.doesNotMatch(transcriptArtifact(result).content, /could not be recognised/);
+  } finally { restore(); }
+});
+
+test('stopping gives up when nothing is written down any more, and says what is missing', async () => {
+  const { transcriber, speak, restore } = await transcriberWithFakeWorker({ answerAfterMs: null, stallMs: 300 });
+  try {
+    speak(3);
+    const started = Date.now();
+    const result = await transcriber.stop();
+    assert.ok(Date.now() - started >= 250, 'it did wait');
+    assert.equal(result.lines.length, 0);
+    assert.equal(result.dropped, 3);
+    assert.match(transcriptArtifact(result).content, /3 pieces at the end could not be recognised in time and are missing\./);
+  } finally { restore(); }
+});

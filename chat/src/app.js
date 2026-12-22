@@ -5039,9 +5039,10 @@ function renderCall(state) {
   status.textContent = [
     state.peers.length ? '' : 'Waiting for the others to join…',
     big ? 'Tap the big picture to go back to all.' : state.peers.length ? 'Tap a picture to make it big.' : '',
-    ts.finishing ? `Finishing the transcript: writing down what was said last${ts.queued ? ` (${ts.queued} ${ts.queued === 1 ? 'piece' : 'pieces'} left)` : ''}. It is posted to #team when done.` : '',
+    ts.finishing ? `Finishing the transcript: writing down what was said last${ts.queued ? ` (${ts.queued} ${ts.queued === 1 ? 'piece' : 'pieces'} left${ts.backlogSeconds >= 60 ? `, about ${Math.round(ts.backlogSeconds / 60)} min of speech` : ''}; keep this page open)` : ''}. It is posted to #team when done.` : '',
     ts.running && !ts.finishing && ts.paused ? `Transcription paused on this device (${ts.lines} lines so far). Nothing is written down until you resume it.` : '',
     ts.running && !ts.finishing && !ts.paused ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ''}). Say "Hey <name>" and a request to ask a colleague in #team.` : '',
+    ts.running && !ts.finishing && !ts.paused && ts.backlogSeconds >= 60 ? `The transcription is falling behind: about ${Math.round(ts.backlogSeconds / 60)} min of speech is still waiting. Ending the call will wait until it has caught up.` : '',
     ts.running && !ts.finishing && !ts.paused && lastHeard ? `Heard: ${lastHeard.speaker}: ${lastHeard.text.length > 90 ? `${lastHeard.text.slice(0, 90)}…` : lastHeard.text}` : '',
     wakeListener.active() ? `${wakeListener.active().colleague.name} is listening to ${wakeListener.active().speaker}. Say "${wakeListener.active().colleague.name} Ende" to send, "${wakeListener.active().colleague.name} abbrechen" to drop it.` : '',
     others.length ? `Transcription ${state.transcriptPaused ? 'paused' : 'running'} (${others.join(', ')}).` : '',

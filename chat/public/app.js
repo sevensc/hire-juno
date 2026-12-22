@@ -6718,6 +6718,7 @@
   var MIN_SECONDS = 2;
   var PAUSE_SECONDS = 0.8;
   var QUIET = 8e-3;
+  var STALL_MS = 12e4;
   var INVENTED = [
     /danke (fürs|für's|für das) (zuschauen|zusehen|zuhören)/i,
     /vielen dank (fürs|für's|für das) (zuschauen|zusehen|zuhören)/i,
@@ -6740,7 +6741,7 @@
     }
     return kept.join(" ");
   }
-  function createTranscriber({ language = "german", onChange, onLine } = {}) {
+  function createTranscriber({ language = "german", onChange, onLine, stallMs = STALL_MS } = {}) {
     let worker = null;
     let ready = null;
     let device = null;
@@ -6755,9 +6756,10 @@
     let stopping = false;
     let paused = false;
     let lastMs = null;
+    let lastProgressAt = Date.now();
     const changed = () => onChange?.(state());
     function state() {
-      return { running: Boolean(startedAt), paused, finishing: stopping, device, model: modelName, progress, lines: lines.length, queued: queue.length + (busy ? 1 : 0), lastMs, ready: Boolean(device) };
+      return { running: Boolean(startedAt), paused, finishing: stopping, device, model: modelName, progress, lines: lines.length, queued: queue.length + (busy ? 1 : 0), backlogSeconds: Math.round(queue.reduce((sum, p3) => sum + p3.audio.length / RATE, 0)), lastMs, ready: Boolean(device) };
     }
     function loadWorker() {
       if (ready) return ready;
@@ -6789,6 +6791,7 @@
       const meta = pending.get(msg.id);
       pending.delete(msg.id);
       busy = false;
+      lastProgressAt = Date.now();
       if (msg.type === "text") {
         lastMs = msg.ms;
         const text2 = cleanPiece(msg.text);
@@ -6911,8 +6914,11 @@
         stopping = true;
         for (const k3 of [...sources.keys()]) detach(k3);
         changed();
-        for (let i3 = 0; i3 < 600 && (queue.length || busy); i3++) await new Promise((r3) => setTimeout(r3, 200));
-        const result = { startedAt, endedAt: Date.now(), model: modelName, lines: [...lines].sort((a3, b2) => a3.at - b2.at) };
+        lastProgressAt = Date.now();
+        while ((queue.length || busy) && Date.now() - lastProgressAt < stallMs) await new Promise((r3) => setTimeout(r3, 200));
+        const dropped = queue.length + (busy ? 1 : 0);
+        queue.length = 0;
+        const result = { startedAt, endedAt: Date.now(), model: modelName, lines: [...lines].sort((a3, b2) => a3.at - b2.at), dropped };
         startedAt = null;
         stopping = false;
         paused = false;
@@ -6942,13 +6948,14 @@
     } catch {
     }
   }
-  function transcriptArtifact({ startedAt, endedAt, model, lines }) {
+  function transcriptArtifact({ startedAt, endedAt, model, lines, dropped = 0 }) {
     const date = new Date(startedAt).toLocaleDateString([], { day: "2-digit", month: "2-digit", year: "numeric" });
     const time = (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     const title = `Call transcript ${date}, ${time(startedAt)}\u2013${time(endedAt)}`;
     const speakers = [...new Set(lines.map((l3) => l3.speaker))];
     const parts = [`# ${title}`, "", `Speakers: ${speakers.join(", ") || "\u2013"}${model ? ` \xB7 Recognised with ${model} on the device that recorded it` : ""}`, ""];
     if (!lines.length) parts.push("Nothing was recognised.");
+    if (dropped > 0) parts.push(`*Note: ${dropped} ${dropped === 1 ? "piece" : "pieces"} at the end could not be recognised in time and ${dropped === 1 ? "is" : "are"} missing.*`, "");
     let last = null;
     for (const line of lines) {
       if (line.speaker !== last) parts.push("", `**${line.speaker}** (${time(line.at)})`);
@@ -10883,9 +10890,10 @@
     status.textContent = [
       state.peers.length ? "" : "Waiting for the others to join\u2026",
       big ? "Tap the big picture to go back to all." : state.peers.length ? "Tap a picture to make it big." : "",
-      ts.finishing ? `Finishing the transcript: writing down what was said last${ts.queued ? ` (${ts.queued} ${ts.queued === 1 ? "piece" : "pieces"} left)` : ""}. It is posted to #team when done.` : "",
+      ts.finishing ? `Finishing the transcript: writing down what was said last${ts.queued ? ` (${ts.queued} ${ts.queued === 1 ? "piece" : "pieces"} left${ts.backlogSeconds >= 60 ? `, about ${Math.round(ts.backlogSeconds / 60)} min of speech` : ""}; keep this page open)` : ""}. It is posted to #team when done.` : "",
       ts.running && !ts.finishing && ts.paused ? `Transcription paused on this device (${ts.lines} lines so far). Nothing is written down until you resume it.` : "",
       ts.running && !ts.finishing && !ts.paused ? `Transcription running on this device (${ts.model}, ${ts.device}, ${ts.lines} lines${ts.queued ? `, ${ts.queued} waiting` : ""}). Say "Hey <name>" and a request to ask a colleague in #team.` : "",
+      ts.running && !ts.finishing && !ts.paused && ts.backlogSeconds >= 60 ? `The transcription is falling behind: about ${Math.round(ts.backlogSeconds / 60)} min of speech is still waiting. Ending the call will wait until it has caught up.` : "",
       ts.running && !ts.finishing && !ts.paused && lastHeard ? `Heard: ${lastHeard.speaker}: ${lastHeard.text.length > 90 ? `${lastHeard.text.slice(0, 90)}\u2026` : lastHeard.text}` : "",
       wakeListener.active() ? `${wakeListener.active().colleague.name} is listening to ${wakeListener.active().speaker}. Say "${wakeListener.active().colleague.name} Ende" to send, "${wakeListener.active().colleague.name} abbrechen" to drop it.` : "",
       others.length ? `Transcription ${state.transcriptPaused ? "paused" : "running"} (${others.join(", ")}).` : "",
