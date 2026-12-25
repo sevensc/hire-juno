@@ -2,7 +2,7 @@
 
 For [hr/hiring.md](../../../hr/hiring.md) when the human on the other
 side has never hired an AI colleague before. The process itself doesn't
-change — same 16 steps, same stop criterion, same probation. This is
+change — same steps, same stop criterion, same probation. This is
 about pacing and framing, so someone with zero context isn't just
 technically walked through it but actually follows what's happening
 and why.

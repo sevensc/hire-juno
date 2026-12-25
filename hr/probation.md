@@ -18,6 +18,9 @@ The feedback review only runs for active colleagues, so this line is what
 evaluates `Outside the assignment:` journal entries during probation.
 
 ## Decision at the end (the supervisor decides)
+Whatever the decision, the status line on the card in `team/roster.md`
+follows the status in the personnel file.
+
 - **active** — criteria met, the collaboration is a noticeable relief.
   → `status: active` in the personnel file, the feedback review rhythm
   begins.

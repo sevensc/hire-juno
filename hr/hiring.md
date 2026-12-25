@@ -33,7 +33,9 @@ a reasoned rejection.
     short Big Five profile and a sample sentence in the respective tone.
     Design the personalities to be clearly different (e.g. sober / warm
     / cheeky).
-11. The hiring human picks one or combines them.
+11. The hiring human picks one. If they like a trait of another
+    candidate too, they name it, and the HR colleague proposes one
+    coherent personality that has it.
 
 ## Phase 4 — Closing
 12. Create the first version of the personnel file based on
@@ -41,7 +43,9 @@ a reasoned rejection.
     `team/<name>/profile.md`; create an empty
     `memory.md` ("# Memory <name>\n\n_Still empty — will be distilled
     from the journal._") and `journal.md` ("# Journal <name>\n\nAppend-only.
-    Newest on top."); create the folder `skills/`; **create the adapter
+    Newest on top."); create `people-memory.md` (format and rules, from
+    `team/juno/people-memory.md` with the name swapped); create the
+    folder `skills/`; **create the adapter
     for the tool in use** (copy template: the existing adapter of the
     HR colleague, swap name and description) — without this file the
     colleague cannot be called in the tool. Where the adapter lives
@@ -62,8 +66,8 @@ a reasoned rejection.
 15. Update the roster: add a new card for the person in
     `team/roster.md` (image — if step 14 delivered one, otherwise the
     placeholder "no image yet" —, role, supervisor, status, a short
-    personality paragraph). Existing cards stay unchanged; only add, do
-    not rewrite.
+    personality paragraph). Of the existing cards only the status line
+    ever changes, when the status in the personnel file does.
 16. Ask about the examiner panel: "Take the three standard examiners,
     or do you need something different for this one?" Default is the
     standing panel (security/expertise/brand); propose a change only if

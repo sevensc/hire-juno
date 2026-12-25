@@ -206,10 +206,10 @@ const STRINGS = {
     fr: 'Écrit dans {dir}.',
     es: 'Escrito en {dir}.',
   },
-  'Talk to Juno: "@agent-juno" or "claude --agent juno" once {dir} is your working directory.': {
-    de: 'Sprich mit Juno: „@agent-juno" oder „claude --agent juno", sobald {dir} dein Arbeitsverzeichnis ist.',
-    fr: 'Parlez à Juno : « @agent-juno » ou « claude --agent juno » une fois que {dir} est votre répertoire de travail.',
-    es: 'Habla con Juno: "@agent-juno" o "claude --agent juno" una vez que {dir} sea tu directorio de trabajo.',
+  'Talk to Juno: "claude --agent juno" or "@agent-juno" once {dir} is your working directory.': {
+    de: 'Sprich mit Juno: „claude --agent juno" oder „@agent-juno", sobald {dir} dein Arbeitsverzeichnis ist.',
+    fr: 'Parlez à Juno : « claude --agent juno » ou « @agent-juno » une fois que {dir} est votre répertoire de travail.',
+    es: 'Habla con Juno: "claude --agent juno" o "@agent-juno" una vez que {dir} sea tu directorio de trabajo.',
   },
   'No adapter generator for {tool} yet. team/juno/profile.md works as a system prompt as-is — wire it into {tool} by hand, the same way you would any other custom agent.': {
     de: 'Für {tool} gibt es noch keinen Adapter-Generator. team/juno/profile.md funktioniert unverändert als System-Prompt — bind sie händisch in {tool} ein, genau wie jeden anderen eigenen Agenten.',

@@ -241,18 +241,19 @@ as you change something in her file.
 
 ## How to actually talk to her
 
-In Claude Code, with the repo open, any of these works:
-
-```
-@agent-juno I keep losing an hour a week to release notes.
-```
-
-Or just name her in plain language — "have juno run a hiring
-conversation with me" — or start a session with her directly from the
-shell:
+In Claude Code, for a conversation (hiring, feedback review), start a
+session with her directly from the shell, in the repo:
 
 ```
 claude --agent juno
+```
+
+You then talk to her yourself, and she has the whole conversation in
+view. For a short question from a running session, call her as a
+subagent. She then knows only what is passed on to her:
+
+```
+@agent-juno I keep losing an hour a week to release notes.
 ```
 
 The examiners work the same way. The assessment center wants
@@ -267,8 +268,8 @@ context.
 @agent-examiner-brand      …
 ```
 
-Run them one at a time and keep the findings apart — Juno collects them
-afterwards into the report.
+Give each one a run of its own, one after the other or in parallel, and
+keep the findings apart — Juno collects them afterwards into the report.
 
 ---
 

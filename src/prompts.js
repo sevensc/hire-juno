@@ -235,7 +235,7 @@ export function printOutro({ tool, targetDir, gitInit }) {
 
   if (tool.adapters) {
     lines.push(
-      t('Talk to Juno: "@agent-juno" or "claude --agent juno" once {dir} is your working directory.', {
+      t('Talk to Juno: "claude --agent juno" or "@agent-juno" once {dir} is your working directory.', {
         dir: targetDir,
       })
     );

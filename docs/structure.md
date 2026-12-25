@@ -55,19 +55,18 @@ README.md                     This page
 LICENSE                       MIT
 CONTRIBUTING.md               How to propose a change, including to the constitution
 CODE_OF_CONDUCT.md            Contributor Covenant 2.1
-parking-lot.md                Ideas deferred here, with the dates they were parked
 team/juno/juno.mp4            Her intro clip, played by the browser wizard only
-bin/, src/                    The npx installer that writes the list above
+bin/, src/, shared/           The npx installer that writes the list above
 chat/                         hire-juno-chat: a local chat UI for an already-installed team/ (see chat/README.md)
 test/                         Tests for the installer and for chat/
 docs/diagrams/                Sources and rendered SVGs for the two flow diagrams
-scripts/                      One-off tooling for Juno's terminal animation
+scripts/                      One-off tooling: Juno's terminal animation, the feature tour
 .github/workflows/            CI and release automation
 ```
 
 The adapter is the only tool-specific place in the whole repo.
-Constitution, personnel files, and the HR process name no tool and no
-model — switching to something else costs you that one folder.
+Constitution, personnel files, and the HR process name no AI tool and no
+model (GitHub, where tickets live, is the one product they name) — switching to something else costs you that one folder.
 
 The people memory itself (what a colleague remembers about individual
 co-owners) does **not** live in this repo. It lives globally on the

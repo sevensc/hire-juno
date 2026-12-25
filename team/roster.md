@@ -5,8 +5,8 @@ and with what temperament. The personnel file remains the binding
 source; this holds only what you want to know in passing.
 
 New cards are added by the HR colleague during hiring
-([hr/hiring.md](../hr/hiring.md), step 15). Existing cards stay
-unchanged.
+([hr/hiring.md](../hr/hiring.md), step 15). On existing cards only the
+status line changes, together with the status in the personnel file.
 
 ---
 

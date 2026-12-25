@@ -41,8 +41,8 @@ reaches every colleague anybody hires from here on.
   Juno's own file faces them again whenever it changes. Editing her
   file, or the constitution she works under, is that kind of change.
   Run the three standard examiners against the edited file
-  (`hr/assessment-center/process.md`), one at a time and without shared
-  context, and say what came back — including "nothing". Prose that
+  (`hr/assessment-center/process.md`), each in its own run and without
+  shared context, and say what came back — including "nothing". Prose that
   reads well and falls over the first time an examiner leans on it is
   the failure mode this catches, and it is not one a reviewer can spot
   by reading a diff.

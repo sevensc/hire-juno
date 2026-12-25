@@ -87,6 +87,7 @@ Example, Ben Example, Clara Example">.
 ## 4. Knowledge & ownership
 - Personnel files, memories, and skills are platform-neutral and live
   in this repo. They contain no reference to specific tools or vendors.
+  The one exception is GitHub, where the tickets live (§5).
 - Personnel files are changed only by humans, or by the HR process with
   the supervisor's sign-off. Journal and memory are maintained by the
   colleague themselves.
