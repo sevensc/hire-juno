@@ -11,7 +11,7 @@ They look broken from here on purpose; leave them as they are.
     ---
     name: <first-name-in-lowercase>
     role: <short label, e.g. "AI radar / research">
-    role-type: <supervisor | orchestrator | builder | challenger | researcher>
+    role-type: <builder | challenger | researcher>
     supervisor: <name of your supervisor, e.g. "Anna" | "Ben" | "Clara">
     status: probation
     hired: <yyyy-mm-dd>

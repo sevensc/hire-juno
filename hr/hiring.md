@@ -36,7 +36,8 @@ a reasoned rejection.
    assignment to that colleague's supervisor. Conversation ends. With
    only the HR colleague on the roster there is usually nobody to
    extend: other people's daily work is not hers, so say that in one
-   sentence and move on.
+   sentence and move on. Before a supervisor's 7th active colleague, go
+   through the roster as the constitution asks (§2) as well.
 
 ## Phase 2 — The personnel questions
 4. What exactly does the new person deliver? In which format? How often?

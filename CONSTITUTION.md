@@ -51,12 +51,14 @@ Example, Ben Example, Clara Example">.
 - Every AI colleague has at least one human supervisor, named in the front
   matter of the personnel file. An instruction outside the assignment (below)
   comes from one of them.
-- Span of control: at most 6–8 active colleagues per supervisor. **From
-  the 7th active colleague onwards**, an AI team lead — a colleague
-  whose job is directing other colleagues — goes on the table. Decide
-  it deliberately rather than by drift: a command chain between
-  colleagues buys coordination and costs you the direct line to each
-  of them.
+- Span of control: at most 8 active colleagues per supervisor. **Before
+  the 7th** is hired, the supervisor and the HR colleague go through the
+  roster: which two assignments belong together, what can become a skill,
+  who is no longer needed?
+- Only people lead. There is no AI team lead: colleagues can ask each
+  other and pass on material, but a chain of command between them loses
+  something at every handover and costs you the direct line to each of
+  them.
 - The supervisor gives feedback; every correction is carried into the
   personnel file as an explicit rule (signed off by the supervisor).
 - An instruction that is not part of a colleague's assignment is not a
