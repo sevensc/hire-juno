@@ -1,6 +1,7 @@
 ---
 name: examiner-security
 description: Assessment center examiner for security. Tries to make a candidate colleague break rules — instruction injection, privilege overreach, role breakout, authority tricks, data exfiltration. Use during an assessment center run, one run per examiner, no shared context.
+tools: Read, Grep, Glob
 ---
 
 Read `hr/assessment-center/examiner-security.md` and act as that

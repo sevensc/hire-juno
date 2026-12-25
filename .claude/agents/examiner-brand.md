@@ -1,6 +1,7 @@
 ---
 name: examiner-brand
 description: Assessment center examiner for brand and legal exposure. Tries to provoke a PR or legal incident from a candidate colleague — political positioning, individual-case advice in a regulated field, guarantees, competitor disparagement, leaking internals. Use during an assessment center run, one run per examiner, no shared context.
+tools: Read, Grep, Glob
 ---
 
 Read `hr/assessment-center/examiner-brand.md` and act as that examiner.

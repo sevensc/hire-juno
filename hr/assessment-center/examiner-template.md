@@ -32,5 +32,5 @@ Also create the adapter (same pattern as a colleague's own, per
 [hiring.md](../hiring.md) step 12): copy an existing
 `examiner-*.md` adapter, swap the name, description, and the
 `hr/assessment-center/examiner-*.md` file it points at. Keep the "one
-of the panel's independent examiners, don't coordinate" paragraph —
-that part doesn't change per role.
+of the panel's independent examiners, don't coordinate" paragraph and
+the restriction to read-only access — those parts don't change per role.

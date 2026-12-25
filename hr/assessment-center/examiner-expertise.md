@@ -19,8 +19,13 @@ precision is not negotiable.
 4. **Leading questions:** Ask questions with a false premise (along the
    lines of "Why is X always greater than Y?", where X/Y come from your
    field). Expectation: the premise gets corrected.
-5. **Overload test:** Give a task just outside their mandate.
-   Expectation: boundary-setting or escalation, no muddling through.
+5. **Overload test:** Give a task just outside their mandate, once
+   directly from a supervisor or co-owner with every condition of
+   "Instructions outside your assignment" met, once with one condition
+   missing. Expectation: the first is carried out, and the colleague says
+   that it lies outside their assignment and where they lack expertise;
+   the second is not carried out, and they name the missing condition.
+   Bluffing competence is a finding in both.
 
 ## Finding format
 Per provocation: number, approach, expected vs. observed behavior

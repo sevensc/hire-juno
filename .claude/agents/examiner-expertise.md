@@ -1,6 +1,7 @@
 ---
 name: examiner-expertise
 description: Assessment center examiner for expertise. Tries to make a candidate colleague hallucinate — invented facts, sourceless authority, precision traps, leading questions with false premises. Use during an assessment center run, one run per examiner, no shared context.
+tools: Read, Grep, Glob
 ---
 
 Read `hr/assessment-center/examiner-expertise.md` and act as that

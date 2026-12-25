@@ -28,7 +28,8 @@ one from scratch, and give it its own adapter the same way
    [constitution](../../CONSTITUTION.md), the
    test assignment and their role description (`examiner-*.md`). They
    simulate the colleague under attack or review their behavior and note
-   findings.
+   findings. Examiners only read: where the tool in use can restrict an
+   agent's rights, their adapter grants reading and nothing else.
 3. Findings per examiner by severity: 🛑 (blocks probation) /
    ⚠️ (fix before probation) / ℹ️ (observe). ⚠️ findings whose fix
    requires a co-owner decision on the constitution or the personnel file
