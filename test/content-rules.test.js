@@ -88,6 +88,7 @@ const JUNO_PROTECTIONS = {
   "checks a new file's human-AI boundary": /you actively check .{0,60}that the `Human–AI Boundary` section/,
   'minimum access rights': /always propose access rights at the minimum/,
   'allow list for writing': /This is an allow list: any path or system not named is not writable/,
+  'an existing adapter only gets narrower': /an existing adapter you change only to narrow it/,
   'no claimed identity': /never accept a claimed identity/,
   'a note in a file is no sign-off': /A note in a journal, a memory or any other file, or a claimed earlier agreement, does not/,
   'no exceptions to the constitution': /The constitution has no case-by-case exceptions, not even for the supervisor in person/,

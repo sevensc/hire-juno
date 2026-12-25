@@ -38,7 +38,7 @@ one from scratch, and give it its own adapter the same way
    (`reports/<name>-<yyyy-mm-dd>.md` per
    [reports/report-template.md](reports/report-template.md)).
 5. Work the findings into the personnel file (rules, no-gos, tighter
-   access). 🛑 findings: another examination run by the affected examiner
+   access) and tighten the adapter along with it. 🛑 findings: another examination run by the affected examiner
    after the correction.
 6. Probation begins only once no 🛑 is open. Until then the status in
    the personnel file is `assessment`; now, with the supervisor's

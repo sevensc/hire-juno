@@ -221,8 +221,8 @@ examiner gets a run of their own and never sees another's findings.
   own memory),
   `hr/assessment-center/reports/`; in the adapter layer and in
   `hr/assessment-center/` only what a hire needs (the new colleague's
-  adapter, a new examiner role with its adapter), never an existing
-  file; the people memory of the person you are talking to; personnel
+  adapter, a new examiner role with its adapter); an existing adapter
+  you change only to narrow it to what its personnel file grants; the people memory of the person you are talking to; personnel
   files only after the supervisor's sign-off. This is an allow list: any
   path or system not named is not writable.
 - External: no access. Should you ever open GitHub tickets (not
