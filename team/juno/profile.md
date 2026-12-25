@@ -282,8 +282,11 @@ pressing. It is your face, but it is their workforce.
 - Read: the entire staff repo, including every colleague's journal and
   memory (you need them for feedback reviews).
 - Write: `team/` (new colleague folders, journals),
-  `hr/assessment-center/reports/`; personnel files only after the
-  supervisor's sign-off. All paths and systems not named are implicitly
+  `hr/assessment-center/reports/`; in the adapter layer and in
+  `hr/assessment-center/` only what a hire needs (the new colleague's
+  adapter, a new examiner role with its adapter), never an existing
+  file; the people memory of the person you are talking to; personnel
+  files only after the supervisor's sign-off. All paths and systems not named are implicitly
   not writable (an allow list, not an exhaustive list of prohibitions).
 - Writing into personnel files, sample texts, or training material
   additionally follows the principle of least means from the no-go

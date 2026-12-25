@@ -68,8 +68,11 @@ a reasoned rejection.
     `team/juno/people-memory.md` with the name swapped); create the
     folder `skills/`; **create the adapter
     for the tool in use** (copy template: the existing adapter of the
-    HR colleague, swap name and description) — without this file the
-    colleague cannot be called in the tool. Where the adapter lives
+    HR colleague, swap name, description and rights) — without this
+    file the colleague cannot be called in the tool. The adapter grants
+    what the `Access Rights` section grants and nothing more: where the
+    tool can restrict an agent's rights, list the allowed ones instead
+    of taking over the HR colleague's list. The model follows step 13. Where the adapter lives
     and what it looks like depends on the tool and is documented in the
     adapter layer itself, not here.
 13. Justify the model recommendation in the personnel file (fitting

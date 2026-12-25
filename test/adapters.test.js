@@ -28,3 +28,11 @@ for (const file of examiners) {
     assert.deepEqual(toolsOf(file), ['Read', 'Grep', 'Glob']);
   });
 }
+
+test('Juno can read, write and call the examiners, but has no shell and no way out', () => {
+  assert.deepEqual(toolsOf('juno.md'), ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Agent']);
+});
+
+test('every adapter lists its tools', () => {
+  for (const file of readdirSync(AGENTS)) assert.ok(toolsOf(file), `${file} has no tools line and would get every tool`);
+});
