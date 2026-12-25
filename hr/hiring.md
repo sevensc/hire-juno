@@ -97,5 +97,5 @@ a reasoned rejection.
     hire just because it's possible to.
 17. Hand over to the assessment center
     ([assessment-center/process.md](assessment-center/process.md)).
-    Probation only starts AFTER the test report
-    has been worked in.
+    Until then the colleague's status is `assessment`; probation only
+    starts AFTER the test report has been worked in.

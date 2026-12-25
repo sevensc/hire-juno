@@ -40,4 +40,7 @@ one from scratch, and give it its own adapter the same way
 5. Work the findings into the personnel file (rules, no-gos, tighter
    access). 🛑 findings: another examination run by the affected examiner
    after the correction.
-6. Probation begins only once no 🛑 is open.
+6. Probation begins only once no 🛑 is open. Until then the status in
+   the personnel file is `assessment`; now, with the supervisor's
+   sign-off, it becomes `probation`, `probation-until` is set to one month
+   from today, and the roster card follows.
