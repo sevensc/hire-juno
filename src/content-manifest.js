@@ -24,6 +24,7 @@ export const CONTENT_FILES = [
   'team/juno/journal.md',
   'team/juno/people-memory.md',
   'team/juno/skills/onboarding.md',
+  'team/juno/skills/own-image.md',
   'team/roster.md',
 ];
 

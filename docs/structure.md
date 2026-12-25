@@ -8,8 +8,8 @@ The file list below is checked against the installer's manifest by a
 test (`test/structure-doc.test.js`), so it cannot quietly drift out
 of date.
 
-**The workforce — this is what you get.** 24 files with Claude Code
-selected, 19 with anything else; the four adapters and the rule that
+**The workforce — this is what you get.** 25 files with Claude Code
+selected, 20 with anything else; the four adapters and the rule that
 loads the constitution are the difference.
 
 <!-- scaffolded-files:start -->
@@ -39,6 +39,7 @@ team/
     juno.png                  Her photo
     skills/
       onboarding.md           A skill, not a rule — pacing for a first-time co-owner
+      own-image.md            How she comes to an image of her own, once, if wanted
 .claude/
   agents/                     Written only if you pick Claude Code
     juno.md                   Makes Juno callable as an agent in the tool

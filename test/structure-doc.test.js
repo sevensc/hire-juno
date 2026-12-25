@@ -94,3 +94,8 @@ test('the file count the structure doc quotes is the count it lists', () => {
     `docs/structure.md should say "${written.length} files with Claude Code selected"`
   );
 });
+
+test('the README quotes the same file count', () => {
+  const readme = readFileSync(join(PACKAGE_ROOT, 'README.md'), 'utf8').replace(/\s+/g, ' ');
+  assert.ok(readme.includes(`before it lands in ${scaffoldedFiles().length} files`));
+});

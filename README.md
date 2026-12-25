@@ -185,7 +185,7 @@ break the "nothing leaves your machine" browser path below). Second
 question is terminal or browser. Browser opens a guided setup
 page (nothing leaves your machine), with a live preview of
 `CONSTITUTION.md` and Juno's personnel file as you type — useful for
-catching a typo before it lands in 24 files. Terminal asks the same
+catching a typo before it lands in 25 files. Terminal asks the same
 questions as plain prompts, right where you are. Either way, one
 question at a time, same order both places: what your team is called,
 what the workforce is for (personal project, small startup,
