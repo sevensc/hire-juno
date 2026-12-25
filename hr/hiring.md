@@ -17,6 +17,26 @@ a reasoned rejection.
 2. How often does it occur? (daily / weekly / monthly / one-off)
 3. **If one-off:** reject. Recommendation: handle it as a one-off
    assignment, no new colleague. Conversation ends.
+   **If recurring:** a recurring need is not yet a new colleague. Go
+   through `team/roster.md` first: could someone already here do it with
+   a new skill or a wider assignment? That is the default. A new
+   colleague needs at least one of these reasons, named in the
+   conversation:
+   - **Parallel work:** it has to run at the same time as the work of
+     the colleague closest to it.
+   - **Separate context:** it needs so much material of its own that it
+     would crowd out the rest of that colleague's work.
+   - **Verification:** it checks someone's work and must not be done by
+     the one who did it.
+   - **Separate rights:** it needs access that the colleague closest to
+     it should not have.
+
+   If none applies: propose the skill (as in
+   [feedback-review.md](feedback-review.md), step 2) or the wider
+   assignment to that colleague's supervisor. Conversation ends. With
+   only the HR colleague on the roster there is usually nobody to
+   extend: other people's daily work is not hers, so say that in one
+   sentence and move on.
 
 ## Phase 2 — The personnel questions
 4. What exactly does the new person deliver? In which format? How often?

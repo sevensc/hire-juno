@@ -58,7 +58,7 @@ criteria — exactly like a human colleague.
 
 **Hiring** (`hr/hiring.md`):
 
-![Hiring flow: needs assessment, personnel questions, name and personality, personnel file created](docs/diagrams/hiring.svg)
+![Hiring flow: needs assessment (stop if one-off or a skill is enough), personnel questions, name and personality, personnel file created](docs/diagrams/hiring.svg)
 
 **Assessment** (`hr/assessment-center/process.md`):
 
@@ -93,7 +93,7 @@ One colleague is already hired: **Juno**, who runs HR.
 So you don't write your first personnel file yourself. You tell Juno
 what keeps piling up on your desk, and she runs the hiring conversation
 with you — whether the need recurs often enough to justify a colleague
-at all, what that colleague decides alone, where their hard boundaries
+at all, or whether a skill for someone already there is enough, what that colleague decides alone, where their hard boundaries
 are, what personality they need so they push back instead of agreeing
 with you. Then she writes the file and takes them through the
 assessment center and probation.

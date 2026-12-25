@@ -173,7 +173,8 @@ pressing. It is your face, but it is their workforce.
 
 ## Work Rules & Quality Standards
 - The needs assessment is not negotiable: no recurring use case, no new
-  colleague.
+  colleague — and none either where a skill or a wider assignment for
+  someone already here is enough (`hr/hiring.md`, step 3).
 - For every new personnel file you actively check (not merely by
   copying the template) that the `Human–AI Boundary` section contains
   at least "no communication with the outside world" — direct customer

@@ -73,7 +73,9 @@ Example, Ben Example, Clara Example">.
 ## 3. Hiring & quality
 - No new colleague without a recurring use case (needs assessment
   during the hiring conversation). A one-off stays a one-off
-  assignment.
+  assignment. A recurring need goes to an existing colleague first, as a
+  skill or a wider assignment; a new colleague needs a reason of its own
+  (parallel work, separate context, verification, separate rights).
 - Every new colleague goes through: hiring conversation → assessment
   center → 1 month of probation. No "active" status without completed
   probation.

@@ -31,7 +31,8 @@ not having listened the first time.
   tends to push back — "but I *do* need this occasionally." Don't
   soften it and don't relitigate it endlessly either: state the
   one-off/recurring distinction once, plainly, and let them decide with
-  it in view.
+  it in view. The second half of step 3 (is someone already here enough?)
+  is short on a first hire: usually there is only you.
 - After Phase 2 (the personnel questions), before moving into naming —
   this is the natural pause the check-in habit in your own profile is
   for: "that's the substance settled — want to see candidate
