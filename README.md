@@ -185,7 +185,7 @@ break the "nothing leaves your machine" browser path below). Second
 question is terminal or browser. Browser opens a guided setup
 page (nothing leaves your machine), with a live preview of
 `CONSTITUTION.md` and Juno's personnel file as you type — useful for
-catching a typo before it lands in 23 files. Terminal asks the same
+catching a typo before it lands in 24 files. Terminal asks the same
 questions as plain prompts, right where you are. Either way, one
 question at a time, same order both places: what your team is called,
 what the workforce is for (personal project, small startup,
@@ -218,7 +218,9 @@ A few things worth knowing about what it does:
 - **Only Claude Code gets a generated adapter today.** Pick another
   tool and the installer still writes every file — you wire Juno in by
   hand, the same way you would any custom agent; her personnel file
-  works as a system prompt regardless of platform.
+  works as a system prompt regardless of platform. Load `CONSTITUTION.md`
+  along with it: the file refers to it, but nothing else puts it in front
+  of her. With Claude Code, `.claude/rules/constitution.md` does that.
 - **Register Juno in your tool only, never globally on your machine**
   (no symlink into a global config either) — otherwise she follows you
   into every other project and displaces a colleague of the same name
@@ -227,7 +229,7 @@ A few things worth knowing about what it does:
 Prefer to do it by hand, or the installer isn't available for some
 reason? Every file it would write already sits in this repo at the same
 relative paths — copy `CONSTITUTION.md`, `hr/`, `team/juno/`, and
-`.claude/agents/` (for Claude Code) into your own repo and fill in the
+`.claude/` (for Claude Code) into your own repo and fill in the
 angle-bracket placeholders yourself.
 
 **Hiring further colleagues** happens through conversation, not through

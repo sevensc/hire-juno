@@ -8,8 +8,9 @@ The file list below is checked against the installer's manifest by a
 test (`test/structure-doc.test.js`), so it cannot quietly drift out
 of date.
 
-**The workforce — this is what you get.** 23 files with Claude Code
-selected, 19 with anything else; the four adapters are the difference.
+**The workforce — this is what you get.** 24 files with Claude Code
+selected, 19 with anything else; the four adapters and the rule that
+loads the constitution are the difference.
 
 <!-- scaffolded-files:start -->
 ```
@@ -44,6 +45,8 @@ team/
     examiner-security.md      The standard panel, the same three roles as above
     examiner-expertise.md
     examiner-brand.md
+  rules/
+    constitution.md           Loads CONSTITUTION.md into every session, without anyone having to read it
 ```
 <!-- scaffolded-files:end -->
 

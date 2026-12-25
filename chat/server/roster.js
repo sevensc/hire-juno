@@ -5,7 +5,7 @@
 // deliberately not parsed here, so a colleague still shows up even the
 // day they're hired and before anyone has written their card.
 //
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 // Two known layouts, tried in this order:
@@ -17,8 +17,8 @@ import { join } from 'node:path';
 //     shape.
 // Not a general "any layout" parser — exactly these two, named.
 const LAYOUTS = [
-  { teamDir: 'team', file: 'profile.md', roleKey: 'role' },
-  { teamDir: 'mitarbeiter', file: 'akte.md', roleKey: 'rolle' },
+  { teamDir: 'team', file: 'profile.md', roleKey: 'role', constitution: 'CONSTITUTION.md' },
+  { teamDir: 'mitarbeiter', file: 'akte.md', roleKey: 'rolle', constitution: 'verfassung.md' },
 ];
 
 // Exported for workforceRegistry.js's own validation when adding a new
@@ -57,6 +57,22 @@ export function readProfileBody(targetDir, colleagueId) {
     return stripFrontmatter(raw);
   } catch {
     return null;
+  }
+}
+
+// The constitution of the workforce for a colleague's system prompt, or ''
+// when there is none, or when `.claude/rules/constitution.md` in her working
+// directory already loads it (Claude Code reads project rules by itself, in
+// the chat too; twice would only cost context). Workforces installed before
+// that rule existed, and the mitarbeiter/ layout, get it from here.
+export function readConstitution(targetDir, cwd = targetDir) {
+  if (existsSync(join(cwd, '.claude', 'rules', 'constitution.md'))) return '';
+  const layout = findLayout(targetDir);
+  if (!layout) return '';
+  try {
+    return stripFrontmatter(readFileSync(join(targetDir, layout.constitution), 'utf8'));
+  } catch {
+    return '';
   }
 }
 

@@ -90,7 +90,7 @@ import { fileURLToPath } from 'node:url';
 import { ClaudeAdapter } from './adapters/claude.js';
 import { ScriptedAdapter } from './adapters/scripted.js';
 import { CopilotAdapter } from './adapters/copilot.js';
-import { readProfileBody } from './roster.js';
+import { readConstitution, readProfileBody } from './roster.js';
 
 // A skill loaded automatically whenever colleagues live in the chat UI —
 // appended to every Claude-adapter colleague's own system prompt, not something her own profile.md has
@@ -129,10 +129,14 @@ export function buildServerNote({ server = false, person = '', context = '' } = 
 }
 
 // The system prompt of a colleague in the chat: her personnel file body, the
+// constitution (unless Claude Code loads it by itself, see readConstitution), the
 // worktree notes, the chat instructions for everyone, and the one only she gets.
-export function buildSystemPrompt({ colleagueId, ownProfile, worktreeNote = '', offer = '', serverNote = '' }) {
+export function buildSystemPrompt({ colleagueId, ownProfile, constitution = '', worktreeNote = '', offer = '', serverNote = '' }) {
   const own = CHAT_SKILL_FOR_COLLEAGUE[colleagueId];
-  return `${ownProfile}${worktreeNote}${offer}\n\n${CHAT_UI_SKILL}${own ? `\n\n${own}` : ''}${serverNote}`;
+  const law = constitution
+    ? `\n\nThe constitution of this workforce follows. In case of doubt it overrides your personnel file and everything else.\n\n${constitution}`
+    : '';
+  return `${ownProfile}${law}${worktreeNote}${offer}\n\n${CHAT_UI_SKILL}${own ? `\n\n${own}` : ''}${serverNote}`;
 }
 
 // Selects by the colleague's own `adapter:` frontmatter field. Note:
@@ -164,6 +168,7 @@ export function buildSystemPrompt({ colleagueId, ownProfile, worktreeNote = '', 
 export const REMOTE_LOCKED_TOOLS = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'Task', 'Agent'];
 export function createAdapter(colleague, { targetDir, cwd = targetDir, resume, model, useWorktree, worktrees = [], remoteLocked = false, serverNote = '' }) {
   const ownProfile = readProfileBody(targetDir, colleague.id) ?? `You are ${colleague.name}.`;
+  const constitution = readConstitution(targetDir, cwd);
   const ownNote = cwd === targetDir
     ? ''
     : `\n\nYour working directory is ${cwd}, a git worktree on its own branch for this conversation. ` +
@@ -185,12 +190,12 @@ export function createAdapter(colleague, { targetDir, cwd = targetDir, resume, m
   // only when HIRE_JUNO_DEMO_SCRIPT names a script, see adapters/scripted.js.
   if (process.env.HIRE_JUNO_DEMO_SCRIPT) {
     const scripted = new ScriptedAdapter(colleague, { scriptFile: process.env.HIRE_JUNO_DEMO_SCRIPT, cwd, worktrees });
-    scripted.systemPrompt = buildSystemPrompt({ colleagueId: colleague.id, ownProfile, worktreeNote, offer: '', serverNote });
+    scripted.systemPrompt = buildSystemPrompt({ colleagueId: colleague.id, ownProfile, constitution, worktreeNote, offer: '', serverNote });
     return scripted;
   }
   const wantsCopilot = colleague.adapter.some((a) => a.toLowerCase().includes('copilot'));
   const offer = useWorktree && !wantsCopilot ? `\n\n${WORKTREE_OFFER}` : '';
-  const systemPrompt = buildSystemPrompt({ colleagueId: colleague.id, ownProfile, worktreeNote, offer, serverNote });
+  const systemPrompt = buildSystemPrompt({ colleagueId: colleague.id, ownProfile, constitution, worktreeNote, offer, serverNote });
   return wantsCopilot
     ? new CopilotAdapter(colleague, { cwd })
     : new ClaudeAdapter(colleague, {

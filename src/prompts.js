@@ -242,7 +242,7 @@ export function printOutro({ tool, targetDir, gitInit }) {
   } else {
     lines.push(
       t(
-        'No adapter generator for {tool} yet. team/juno/profile.md works as a system prompt as-is — wire it into {tool} by hand, the same way you would any other custom agent.',
+        'No adapter generator for {tool} yet. team/juno/profile.md works as a system prompt as-is — wire it into {tool} by hand, together with CONSTITUTION.md, the same way you would any other custom agent.',
         { tool: tool.label }
       )
     );

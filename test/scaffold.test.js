@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { BINARY_FILES, CONTENT_FILES } from '../src/content-manifest.js';
 import { findCollisions, PACKAGE_ROOT, scaffold } from '../src/scaffold.js';
 import { buildSubstitutions } from '../src/substitute.js';
-import { TOOLS } from '../src/tools.js';
+import { findTool, TOOLS } from '../src/tools.js';
 
 const SUBSTITUTIONS = buildSubstitutions({
   workforceId: 'acme',
@@ -18,6 +18,8 @@ const SUBSTITUTIONS = buildSubstitutions({
   useCase: 'a small startup',
   language: 'English',
 });
+
+const ADAPTERS = findTool('claude-code').adapters;
 
 function inTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'hire-juno-test-'));
@@ -31,7 +33,7 @@ function inTempDir(fn) {
 test('scaffolding into an empty folder writes every manifest file', () => {
   inTempDir((dir) => {
     const { written } = scaffold({ targetDir: dir, toolValue: 'claude-code', substitutions: SUBSTITUTIONS });
-    assert.equal(written.length, CONTENT_FILES.length + BINARY_FILES.length + 4);
+    assert.equal(written.length, CONTENT_FILES.length + BINARY_FILES.length + ADAPTERS.length);
     for (const rel of written) {
       assert.ok(readFileSync(join(dir, rel)).length > 0, `${rel} was written empty`);
     }
@@ -71,7 +73,7 @@ test('collisions are reported before anything is overwritten', () => {
     assert.deepEqual(findCollisions(dir, 'claude-code'), []);
     scaffold({ targetDir: dir, toolValue: 'claude-code', substitutions: SUBSTITUTIONS });
     const collisions = findCollisions(dir, 'claude-code');
-    assert.equal(collisions.length, CONTENT_FILES.length + BINARY_FILES.length + 4);
+    assert.equal(collisions.length, CONTENT_FILES.length + BINARY_FILES.length + ADAPTERS.length);
   });
 });
 
@@ -79,5 +81,14 @@ test('every file the manifest and the adapters name is actually present in the p
   const adapters = TOOLS.flatMap((tool) => tool.adapters ?? []);
   for (const rel of [...CONTENT_FILES, ...BINARY_FILES, ...adapters]) {
     assert.ok(readFileSync(join(PACKAGE_ROOT, rel)).length > 0, `${rel} is missing or empty in the package`);
+  }
+});
+
+// The test above looks at the checkout. What a user gets is the npm
+// package, and that holds only what package.json's "files" covers.
+test('every scaffolded file is covered by "files" in package.json', () => {
+  const { files } = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8'));
+  for (const rel of [...CONTENT_FILES, ...BINARY_FILES, ...ADAPTERS]) {
+    assert.ok(files.some((f) => rel === f || rel.startsWith(`${f}/`)), `${rel} would be missing from the package`);
   }
 });

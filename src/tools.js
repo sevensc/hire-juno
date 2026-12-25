@@ -13,6 +13,8 @@ export const TOOLS = [
       '.claude/agents/examiner-security.md',
       '.claude/agents/examiner-expertise.md',
       '.claude/agents/examiner-brand.md',
+      // Loads CONSTITUTION.md into every session and sub-agent of the repo.
+      '.claude/rules/constitution.md',
     ],
   },
   { value: 'cursor', label: 'Cursor', adapters: null },

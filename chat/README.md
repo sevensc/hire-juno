@@ -112,7 +112,8 @@ Live, two-way conversations with real agents, not a placeholder:
 
 - **Claude**, via the official `@anthropic-ai/claude-agent-sdk`, in
   process — no wrapper, no ACP. One persistent session per colleague,
-  system prompt straight from her own `profile.md`, token-level
+  system prompt straight from her own `profile.md` plus the
+  constitution, token-level
   streaming, extended-thinking text shown as its own muted block, real
   tool-call permission prompts (Allow/Deny), and a nested, closable
   panel for any subagent she spawns whose type happens to name another

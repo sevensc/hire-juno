@@ -211,10 +211,10 @@ const STRINGS = {
     fr: 'Parlez à Juno : « claude --agent juno » ou « @agent-juno » une fois que {dir} est votre répertoire de travail.',
     es: 'Habla con Juno: "claude --agent juno" o "@agent-juno" una vez que {dir} sea tu directorio de trabajo.',
   },
-  'No adapter generator for {tool} yet. team/juno/profile.md works as a system prompt as-is — wire it into {tool} by hand, the same way you would any other custom agent.': {
-    de: 'Für {tool} gibt es noch keinen Adapter-Generator. team/juno/profile.md funktioniert unverändert als System-Prompt — bind sie händisch in {tool} ein, genau wie jeden anderen eigenen Agenten.',
-    fr: "Pas encore de générateur d'adaptateur pour {tool}. team/juno/profile.md fonctionne tel quel comme prompt système — intégrez-le manuellement dans {tool}, comme pour tout autre agent personnalisé.",
-    es: 'Todavía no hay generador de adaptador para {tool}. team/juno/profile.md funciona tal cual como prompt de sistema — conéctalo a mano en {tool}, igual que cualquier otro agente personalizado.',
+  'No adapter generator for {tool} yet. team/juno/profile.md works as a system prompt as-is — wire it into {tool} by hand, together with CONSTITUTION.md, the same way you would any other custom agent.': {
+    de: 'Für {tool} gibt es noch keinen Adapter-Generator. team/juno/profile.md funktioniert unverändert als System-Prompt — bind sie zusammen mit CONSTITUTION.md händisch in {tool} ein, genau wie jeden anderen eigenen Agenten.',
+    fr: "Pas encore de générateur d'adaptateur pour {tool}. team/juno/profile.md fonctionne tel quel comme prompt système — intégrez-le manuellement dans {tool}, avec CONSTITUTION.md, comme pour tout autre agent personnalisé.",
+    es: 'Todavía no hay generador de adaptador para {tool}. team/juno/profile.md funciona tal cual como prompt de sistema — conéctalo a mano en {tool}, junto con CONSTITUTION.md, igual que cualquier otro agente personalizado.',
   },
   "Git setup didn't finish ({error}) — the files are still there, just run `git init` yourself.": {
     de: 'Git-Einrichtung wurde nicht abgeschlossen ({error}) — die Dateien sind trotzdem da, führe einfach selbst `git init` aus.',

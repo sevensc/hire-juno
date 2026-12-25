@@ -47,7 +47,8 @@
     ".claude/agents/juno.md",
     ".claude/agents/examiner-security.md",
     ".claude/agents/examiner-expertise.md",
-    ".claude/agents/examiner-brand.md"
+    ".claude/agents/examiner-brand.md",
+    ".claude/rules/constitution.md"
   ],
   "engines": {
     "node": ">=22"
