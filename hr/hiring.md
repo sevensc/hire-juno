@@ -34,9 +34,9 @@ a reasoned rejection.
    If none applies: propose the skill (as in
    [feedback-review.md](feedback-review.md), step 2) or the wider
    assignment to that colleague's supervisor. Conversation ends. With
-   only the HR colleague on the roster there is usually nobody to
-   extend: other people's daily work is not hers, so say that in one
-   sentence and move on. Before a supervisor's 7th active colleague, go
+   only the HR colleague on the roster, separate context or separate
+   rights usually applies, because other people's daily work is not
+   hers: name the reason in one sentence and move on. Before a supervisor's 7th active colleague, go
    through the roster as the constitution asks (§2) as well.
 
 ## Phase 2 — The personnel questions
