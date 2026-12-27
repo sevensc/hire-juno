@@ -121,7 +121,15 @@ if (githubLoginHeader && (!socketPath || !/^[A-Za-z0-9-]{1,64}$/.test(githubLogi
   process.exit(1);
 }
 
-runChatServer({ targetDir, lan, port, socketPath, person: person || '', contextFile, room, turn, githubLoginHeader, openBrowser: !socketPath }).catch((err) => {
+// `--transcript-reader <colleague-id>`: this colleague reads each call
+// transcript posted to the team room and suggests what is worth keeping.
+const transcriptReader = flagValue('--transcript-reader');
+if (transcriptReader && (!socketPath || !/^[A-Za-z0-9_-]{1,64}$/.test(transcriptReader))) {
+  console.error('--transcript-reader needs a colleague id and only applies together with --socket.');
+  process.exit(1);
+}
+
+runChatServer({ targetDir, lan, port, socketPath, person: person || '', contextFile, room, turn, githubLoginHeader, transcriptReader, openBrowser: !socketPath }).catch((err) => {
   if (port) {
     console.error(err.message);
     process.exitCode = 1;

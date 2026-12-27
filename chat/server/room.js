@@ -129,8 +129,6 @@ export function roomContextLines(messages) {
     .join('\n');
 }
 
-// The colleague who reads a call transcript as soon as one is posted.
-export const TRANSCRIPT_READER = 'curator';
 const TRANSCRIPT_MAX_CHARS = 40000;
 
 // A transcript with at least five lines of speech (the header, the speaker

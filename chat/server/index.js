@@ -74,7 +74,7 @@ import { connectRoom } from './roomClient.js';
 import { reactionHint } from './reactions.js';
 import { createPusher } from './pushNotify.js';
 import { turnIceServers } from './turn.js';
-import { ROOM_CHANNEL_ID, TEAM_NOTIFY_MODES, TRANSCRIPT_READER, excerptOf, mentionsPerson, replyNote, roomContextLines, roomMentions, roomRow, shouldNotify, transcriptPrompt, transcriptWorthReading, unreadMentions } from './room.js';
+import { ROOM_CHANNEL_ID, TEAM_NOTIFY_MODES, excerptOf, mentionsPerson, replyNote, roomContextLines, roomMentions, roomRow, shouldNotify, transcriptPrompt, transcriptWorthReading, unreadMentions } from './room.js';
 
 // One colleague can now have several independent, parallel
 // conversations running at once (e.g. one session per topic) — each is its own adapter
@@ -423,7 +423,9 @@ export async function listenOnSocket(server, socketPath) {
 // `githubLoginHeader`: on a socket server behind a login proxy that signs
 // people in with GitHub, the request header that carries their GitHub name
 // (e.g. "X-Auth-Request-User"); the profile then knows it without a token.
-export function runChatServer({ targetDir = process.cwd(), openBrowser = true, onReady, lan = false, port: explicitPort = null, socketPath = null, person = '', contextFile = null, room = null, turn = null, githubLoginHeader = null } = {}) {
+// `transcriptReader`: the id of the colleague who reads a call transcript as
+// soon as it is posted to the room; none by default, then nobody does.
+export function runChatServer({ targetDir = process.cwd(), openBrowser = true, onReady, lan = false, port: explicitPort = null, socketPath = null, person = '', contextFile = null, room = null, turn = null, githubLoginHeader = null, transcriptReader = null } = {}) {
   const runningKey = resolvePath(targetDir);
   const running = runningServers.get(runningKey);
   if (running && !running.closing) {
@@ -1585,8 +1587,8 @@ export function runChatServer({ targetDir = process.cwd(), openBrowser = true, o
     // A call transcript has just been posted: the wiki curator reads it, says
     // what is worth keeping and asks before she does anything.
     const handleTranscript = (title, content) => {
-      if (!transcriptWorthReading(content)) return;
-      const curator = readRoster(targetDir).find((c) => c.id === TRANSCRIPT_READER);
+      if (!transcriptReader || !transcriptWorthReading(content)) return;
+      const curator = readRoster(targetDir).find((c) => c.id === transcriptReader);
       if (!curator) return;
       const people = roomState.members.map((m) => m.name).join(', ');
       runRoomTurn(curator.id, transcriptPrompt({ operator: OPERATOR_NAME, people, title, content })).catch(() => {});

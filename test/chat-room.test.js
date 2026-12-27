@@ -364,8 +364,7 @@ test('room replies keep what they answer; reactions are one per person, the same
 });
 
 test('a transcript is read only when it holds speech', async () => {
-  const { transcriptWorthReading, transcriptPrompt, TRANSCRIPT_READER } = await import('../chat/server/room.js');
-  assert.equal(TRANSCRIPT_READER, 'curator');
+  const { transcriptWorthReading, transcriptPrompt } = await import('../chat/server/room.js');
   const empty = '# Call transcript 01.12.2026, 20:00–20:01\n\nSpeakers: – · Recognised with m on the device that recorded it\n\nNothing was recognised.\n';
   assert.equal(transcriptWorthReading(empty), false);
   const lines = ['# T', '', 'Speakers: A', '', '**A** (20:00)', 'eins', 'zwei', 'drei', '**B** (20:01)', 'vier', 'fünf'].join('\n');
